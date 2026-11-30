@@ -10,7 +10,7 @@
 
 # D36 S4: OUR method (proteina -> ProteinEBM -> af2rank) on the v3 targets, from ~/proteina on branch d36aq-c8.
 # Copied from the D36f launcher (tmp/p0/d36f_proteina16.sbatch, itself the LOCKED bad_afdb-26 protocol) with
-# exactly four changes:
+# exactly four changes (plus the W17 SMOKE switch, item 5):
 #   1. Config = *_unified_v3.yaml, a byte copy of the published *_unified.yaml, so outputs land in their own
 #      inference/<config>/ dir instead of the published pools.
 #   2. AF2Rank kernels: cuEq triangle-multiplication OFF by default (CUEQ_MULT=0). W11 verdict 2026-11-24:
@@ -25,6 +25,9 @@
 #      when the native has unresolved residues; the pipeline can still exit 0, so check every target's
 #      af2rank_scores CSV). Resubmit those targets alone (CSV with only them, same OUT) and record the list.
 #   4. CIF_DIR is a variable (default = the D36f dir) because the v3 natives live in a separate symlink dir.
+#   5. SMOKE=1 (W17) runs the same command on config *_unified_c8smoke2 (= the base yaml with nsamples_per_len 8,
+#      committed in 04afb84) so a smoke writes to its own inference/<config>/ dir; it requires NSAMP=8. SMOKE=0
+#      (default) = production config *_unified_v3.
 # CSV and OUT are required (no defaults). PROTEINA_INFERENCE_PRECISION is not set here, as in the locked runs.
 # ~/proteina must stay on d36aq-c8 for the whole run: AF2Rank subprocesses import the checked-out code hours
 # after start, so never switch the checkout (e.g. to d36w8-plainkernel-proteina for the W8 re-score) while an
@@ -39,7 +42,13 @@ export DATA_PATH=/home/gridsan/cou/proteina/data
 export PROTEINA_CONDITIONING_MODE=seq
 export PROTEINA_NSAMPLES_PER_PROTEIN=${NSAMP:-1024}
 cd /home/gridsan/cou/proteina
-C=ca_dssp_extlig_no-sin-pos-emb_beta-1p3-2_finetune-all_v1p6_default-fold-sum_2-seq-S25_16-eff-bs_200-epoch_pdb_purge-test_warmup_maxlen-256_cutoff-190828_unified_v3
+C0=ca_dssp_extlig_no-sin-pos-emb_beta-1p3-2_finetune-all_v1p6_default-fold-sum_2-seq-S25_16-eff-bs_200-epoch_pdb_purge-test_warmup_maxlen-256_cutoff-190828_unified
+SMOKE=${SMOKE:-0}
+case "$SMOKE" in
+  0) C=${C0}_v3 ;;
+  1) C=${C0}_c8smoke2; [ "$PROTEINA_NSAMPLES_PER_PROTEIN" = 8 ] || { echo "SMOKE=1 needs NSAMP=8"; exit 2; } ;;
+  *) echo "SMOKE must be 0 or 1, got $SMOKE"; exit 2 ;;
+esac
 CSV=${CSV:?set CSV}
 OUT=${OUT:?set OUT}
 CUEQ_MULT=${CUEQ_MULT:-0}
@@ -63,7 +72,7 @@ case "$QFD" in
   *) echo "QFD must be 0 or 1, got $QFD"; exit 2 ;;
 esac
 
-echo "HOST=$(hostname) HEAD=$(git rev-parse --short HEAD) CSV=$CSV NSAMP=$PROTEINA_NSAMPLES_PER_PROTEIN OUT=$OUT CIF_DIR=$CIF_DIR CUEQ_MULT=$CUEQ_MULT QFD=$QFD KFLAGS=${KFLAGS[*]} START=$(date)"
+echo "HOST=$(hostname) HEAD=$(git rev-parse --short HEAD) CSV=$CSV NSAMP=$PROTEINA_NSAMPLES_PER_PROTEIN OUT=$OUT C=$C CIF_DIR=$CIF_DIR CUEQ_MULT=$CUEQ_MULT QFD=$QFD KFLAGS=${KFLAGS[*]} START=$(date)"
 python proteinfoundation/prediction_pipeline/run_prediction_pipeline.py \
     --dataset_file "$CSV" --id_col pdb --tms_col tm_score \
     --cif_dir "$CIF_DIR" \
