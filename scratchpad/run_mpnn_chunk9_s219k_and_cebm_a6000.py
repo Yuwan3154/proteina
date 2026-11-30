@@ -630,6 +630,7 @@ def q_bad_afdb_worker(
     ckpt_230k,
     ckpt_231k,
     ckpt_246k,
+    ckpt_278k,
     c2c_ckpt,
     cebm_repo,
     cebm_ckpt,
@@ -663,24 +664,29 @@ def q_bad_afdb_worker(
     topo_tf = [t for t in dm.transform.transforms if type(t).__name__ == "TopologyReferenceTransform"][0]
     topo_tf._ensure_loaded()
 
-    def _load_tri(ck_path, tag):
-        st_dir = os.path.join(out_dir, f".store_bafdb_{tag}_gpu{gpu_id}")
+    ckpt_specs = {
+        "s189k": (ckpt_189k, "189"),
+        "s219k": (ckpt_219k, "219"),
+        "s230k": (ckpt_230k, "230"),
+        "s231k": (ckpt_231k, "231"),
+        "s246k": (ckpt_246k, "246"),
+        "s278k": (ckpt_278k, "278"),
+    }
+    models = {}
+
+    def _get_tri(t_name):
+        if t_name in models:
+            return models[t_name]
+        ck_p, sfx = ckpt_specs[t_name]
+        st_dir = os.path.join(out_dir, f".store_bafdb_{sfx}_gpu{gpu_id}")
         os.makedirs(st_dir, exist_ok=True)
         m = Proteina(cfg_exp, store_dir=st_dir)
-        sd = torch.load(ck_path, map_location="cpu", weights_only=False)
+        sd = torch.load(ck_p, map_location="cpu", weights_only=False)
         m.load_state_dict(sd["state_dict"] if "state_dict" in sd else sd, strict=True)
-        return m.to(dev).eval()
+        models[t_name] = m.to(dev).eval()
+        return models[t_name]
 
-    models = {}
-    for t_name, ck_p, sfx in (
-        ("s189k", ckpt_189k, "189"),
-        ("s219k", ckpt_219k, "219"),
-        ("s230k", ckpt_230k, "230"),
-        ("s231k", ckpt_231k, "231"),
-        ("s246k", ckpt_246k, "246"),
-    ):
-        if ck_p and os.path.exists(ck_p):
-            models[t_name] = _load_tri(ck_p, sfx)
+    avail_tags = [t for t, (ck_p, _) in ckpt_specs.items() if ck_p and os.path.exists(ck_p)]
 
     c2c = ContactToCoordTrainer(model_cfg=MODEL_CFG)
     ck_c2c = torch.load(c2c_ckpt, map_location="cpu", weights_only=False)
@@ -696,9 +702,13 @@ def q_bad_afdb_worker(
             break
         arm, pid = item
         out_json = os.path.join(out_dir, "bad_afdb", arm, f"{pid}.json")
+        existing_rec = None
         if os.path.exists(out_json) and os.path.getsize(out_json) > 0:
-            print(f"[GPU {gpu_id}] SKIP bad_afdb {arm}/{pid}", flush=True)
-            continue
+            existing_rec = json.load(open(out_json))
+            missing_tags = [t for t in avail_tags if f"{t}_mean8" not in existing_rec]
+            if not missing_tags:
+                print(f"[GPU {gpu_id}] SKIP bad_afdb {arm}/{pid}", flush=True)
+                continue
 
         t0_p = time.time()
         tdata = bundle["targets"][pid]
@@ -718,10 +728,48 @@ def q_bad_afdb_worker(
             Lq,
         )
 
+        if existing_rec is not None:
+            # Incremental update: evaluate only missing checkpoint tags (e.g., s278k) and merge into existing JSON
+            rec = dict(existing_rec)
+            run_tags = [t for t in avail_tags if f"{t}_mean8" not in rec]
+            with tempfile.TemporaryDirectory(prefix=f"bafdb_inc_{arm}_{pid}_") as td:
+                nat_pdb = os.path.join(td, "native.pdb")
+                with open(nat_pdb, "w") as fh:
+                    fh.write(tdata["native_pdb_text"])
+                for t in run_tags:
+                    p_t = _generate_mpnn_maps(_get_tri(t), cfg_exp, ref, aatype_q, Lq, K_SAMPLES, TRI_SEED, dev)
+                    pl_t, f1_t = _contact_stats(p_t, cm_nat)
+                    e_t = score_clean(cebm_model, p_t, aatype_q, Lq, T_EVAL, dev)
+                    tms_t = [_fold_and_tm(c2c, p_t[i], aatype_q, Lq, c2c_seed, nat_pdb, usalign, td, f"{t}_{i}", dev) for i in range(K_SAMPLES)]
+                    pk = int(np.argmin(e_t))
+                    mn_map, fn_map = _cebm_reverse_with_corrector(
+                        cebm_model, cebm_diff, (p_t[pk] >= 0.5).astype(np.uint8), aatype_q, Lq, 0.3, 0, dev, T_EVAL, TRI_SEED
+                    )
+                    tm_mn = _fold_and_tm(c2c, mn_map, aatype_q, Lq, c2c_seed, nat_pdb, usalign, td, f"{t}_minE", dev)
+                    tm_fn = _fold_and_tm(c2c, fn_map, aatype_q, Lq, c2c_seed, nat_pdb, usalign, td, f"{t}_fin", dev)
+                    rec[f"pl_{t}"] = pl_t
+                    rec[f"f1_{t}"] = f1_t
+                    rec[f"{t}_mean8"] = float(np.mean(tms_t))
+                    rec[f"{t}_best8"] = float(np.max(tms_t))
+                    rec[f"{t}_cebm_pick"] = float(tms_t[pk])
+                    rec[f"{t}_cebm_minE"] = float(tm_mn)
+                    rec[f"{t}_cebm_final"] = float(tm_fn)
+                    rec[f"tms_{t}"] = [float(x) for x in tms_t]
+            tmp_json = out_json + ".tmp"
+            with open(tmp_json, "w") as fh:
+                json.dump(rec, fh, indent=2)
+            os.replace(tmp_json, out_json)
+            print(
+                f"[GPU {gpu_id}] MERGED {run_tags} -> bad_afdb {arm}/{pid} (L={Lq}) in {time.time() - t0_p:.1f}s | "
+                f"s278k={rec.get('s278k_mean8', np.nan):.4f} | s278k_pick={rec.get('s278k_cebm_pick', np.nan):.4f}",
+                flush=True,
+            )
+            continue
+
         probs, pls, f1s, es = {}, {}, {}, {}
-        ordered_tags = [t for t in ("s189k", "s219k", "s230k", "s231k", "s246k") if t in models]
+        ordered_tags = [t for t in ("s189k", "s219k", "s230k", "s231k", "s246k") if t in avail_tags]
         for t in ordered_tags:
-            probs[t] = _generate_mpnn_maps(models[t], cfg_exp, ref, aatype_q, Lq, K_SAMPLES, TRI_SEED, dev)
+            probs[t] = _generate_mpnn_maps(_get_tri(t), cfg_exp, ref, aatype_q, Lq, K_SAMPLES, TRI_SEED, dev)
             pls[t], f1s[t] = _contact_stats(probs[t], cm_nat)
             es[t] = score_clean(cebm_model, probs[t], aatype_q, Lq, T_EVAL, dev)
 
@@ -808,7 +856,7 @@ def q_bad_afdb_worker(
 
 # ───────────────────────── Comprehensive Summary Report ─────────────────────────
 def summarize_s219k(out_dir, bad_afdb_bundle=None):
-    lines = ["=== MPNN_CHUNK9 S75K..S249K & CONTACTEBM + BAD_AFDB REPORT ==="]
+    lines = ["=== MPNN_CHUNK9 S75K..S278K & CONTACTEBM + BAD_AFDB REPORT ==="]
 
     # 1. Stage-A comparison across t7, equal, self
     stageA_data = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
@@ -822,6 +870,8 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
         ("s231k", "mpnn_s231k"),
         ("s246k", "mpnn_s246k"),
         ("s249k", "mpnn_s249k"),
+        ("s256k", "mpnn_s256k"),
+        ("s278k", "mpnn_s278k"),
     ):
         for arm, n_c in (("t7", 4), ("equal", 8), ("self", 8)):
             for c in range(n_c):
@@ -863,12 +913,14 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
                 a189 = np.array([np.mean(stageA_data[f"{arm}{mkey}"]["s189k"][s]) for s in S])
                 a219 = np.array([np.mean(stageA_data[f"{arm}{mkey}"]["s219k"][s]) for s in S])
                 extra_strs = []
-                for xtag in ("s208k", "s230k", "s231k", "s246k", "s249k"):
+                for xtag in ("s208k", "s230k", "s231k", "s246k", "s249k", "s256k", "s278k"):
                     if xtag in stageA_data[arm] and all(s in stageA_data[f"{arm}{mkey}"][xtag] for s in S):
                         ax = np.array([np.mean(stageA_data[f"{arm}{mkey}"][xtag][s]) for s in S])
                         extra_strs.append(f"{xtag}: {np.mean(ax):.4f} (med {np.median(ax):.4f})")
                 ext_part = (" | " + " | ".join(extra_strs)) if extra_strs else ""
-                top_tag = "s246k" if ("s246k" in stageA_data[arm] and all(s in stageA_data[f"{arm}{mkey}"]["s246k"] for s in S)) else "s231k"
+                top_tag = "s278k" if ("s278k" in stageA_data[arm] and all(s in stageA_data[f"{arm}{mkey}"]["s278k"] for s in S)) else (
+                    "s246k" if ("s246k" in stageA_data[arm] and all(s in stageA_data[f"{arm}{mkey}"]["s246k"] for s in S)) else "s231k"
+                )
                 atop = np.array([np.mean(stageA_data[f"{arm}{mkey}"][top_tag][s]) for s in S])
                 mutop, lotop, hitop = boot_ci(atop, rng)
                 d_top_75 = atop - a75
@@ -895,6 +947,8 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
         ("s231k", "mpnn_s231k_t7"),
         ("s246k", "mpnn_s246k_t7"),
         ("s249k", "mpnn_s249k_t7"),
+        ("s256k", "mpnn_s256k_t7"),
+        ("s278k", "mpnn_s278k_t7"),
     ):
         for c in range(4):
             p = os.path.join(sb_dir, f"{prefix}_c{c}.jsonl")
@@ -911,6 +965,8 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
         ("pool48_all6_mean", ("s160k", "s189k", "s208k", "s219k", "s230k", "s231k")),
         ("pool56_all7_mean", ("s160k", "s189k", "s208k", "s219k", "s230k", "s231k", "s246k")),
         ("pool64_all8_mean", ("s160k", "s189k", "s208k", "s219k", "s230k", "s231k", "s246k", "s249k")),
+        ("pool72_all9_mean", ("s160k", "s189k", "s208k", "s219k", "s230k", "s231k", "s246k", "s249k", "s278k")),
+        ("pool80_all10_mean", ("s160k", "s189k", "s208k", "s219k", "s230k", "s231k", "s246k", "s249k", "s256k", "s278k")),
     ):
         if all(t in tm_by_arm for t in tags):
             common = set.intersection(*(set(tm_by_arm[t].keys()) for t in tags))
@@ -928,12 +984,16 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
         ("s231k", "mpnn_s231k_cebm_t7"),
         ("s246k", "mpnn_s246k_cebm_t7"),
         ("s249k", "mpnn_s249k_cebm_t7"),
+        ("s256k", "mpnn_s256k_cebm_t7"),
+        ("s278k", "mpnn_s278k_cebm_t7"),
         ("pool16_230_231", "mpnn_pool16_230_231_cebm_t7"),
         ("pool16_246_249", "mpnn_pool16_246_249_cebm_t7"),
         ("pool32_160_189_208_219", "mpnn_pool32_160_189_208_219_cebm_t7"),
         ("pool48_all6", "mpnn_pool48_all6_cebm_t7"),
         ("pool56_all7", "mpnn_pool56_all7_cebm_t7"),
         ("pool64_all8", "mpnn_pool64_all8_cebm_t7"),
+        ("pool72_all9", "mpnn_pool72_all9_cebm_t7"),
+        ("pool80_all10", "mpnn_pool80_all10_cebm_t7"),
     ):
         for c in range(4):
             p = os.path.join(sb_dir, f"{prefix}_c{c}.jsonl")
@@ -961,10 +1021,14 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
                 "s231k",
                 "s246k",
                 "s249k",
+                "s256k",
+                "s278k",
                 "pool16_246_249_mean",
                 "pool48_all6_mean",
                 "pool56_all7_mean",
                 "pool64_all8_mean",
+                "pool72_all9_mean",
+                "pool80_all10_mean",
                 "s75k_cebm_pick",
                 "s189k_cebm_pick",
                 "s208k_cebm_pick",
@@ -975,6 +1039,10 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
                 "s246k_cebm_minE",
                 "s249k_cebm_pick",
                 "s249k_cebm_minE",
+                "s256k_cebm_pick",
+                "s256k_cebm_minE",
+                "s278k_cebm_pick",
+                "s278k_cebm_minE",
                 "pool16_246_249_cebm_pick",
                 "pool16_246_249_cebm_minE",
                 "pool32_160_189_208_219_cebm_pick",
@@ -985,6 +1053,12 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
                 "pool64_all8_cebm_pick",
                 "pool64_all8_cebm_minE",
                 "pool64_all8_cebm_final",
+                "pool72_all9_cebm_pick",
+                "pool72_all9_cebm_minE",
+                "pool72_all9_cebm_final",
+                "pool80_all10_cebm_pick",
+                "pool80_all10_cebm_minE",
+                "pool80_all10_cebm_final",
             ):
                 if arm_name not in tm_by_arm or any(s not in tm_by_arm[arm_name] for s in S):
                     continue
@@ -1002,14 +1076,20 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
             for b_, a_ in (
                 ("s246k", "s75k"),
                 ("s249k", "s75k"),
+                ("s256k", "s75k"),
+                ("s278k", "s75k"),
+                ("s278k", "s246k"),
+                ("s256k", "s246k"),
                 ("s246k", "s231k"),
                 ("s246k_cebm_pick", "s75k"),
-                ("s249k_cebm_pick", "s75k"),
-                ("s246k_cebm_pick", "s231k_cebm_pick"),
-                ("pool16_246_249_cebm_pick", "s75k"),
+                ("s278k_cebm_pick", "s75k"),
+                ("s278k_cebm_pick", "s246k_cebm_pick"),
                 ("pool56_all7_cebm_pick", "s75k"),
                 ("pool64_all8_cebm_pick", "s75k"),
-                ("pool64_all8_cebm_pick", "pool48_all6_cebm_pick"),
+                ("pool72_all9_cebm_pick", "s75k"),
+                ("pool80_all10_cebm_pick", "s75k"),
+                ("pool72_all9_cebm_pick", "pool56_all7_cebm_pick"),
+                ("pool80_all10_cebm_pick", "pool56_all7_cebm_pick"),
             ):
                 if b_ in means and a_ in means:
                     rng = np.random.default_rng(0)
@@ -1029,6 +1109,7 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
             ("s219k", f"mpnn_s219k_{xarm}"),
             ("s231k", f"mpnn_s231k_{xarm}"),
             ("s246k", f"mpnn_s246k_{xarm}"),
+            ("s278k", f"mpnn_s278k_{xarm}"),
         ):
             for c in range(8):
                 p = os.path.join(sb_dir, f"{prefix}_c{c}.jsonl")
@@ -1046,9 +1127,25 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
         if all(s in x_tm[t] for t in ("s189k", "s219k", "s231k", "s246k") for s in S):
             for s in S:
                 x_tm["pool32_189_219_231_246"][s] = x_tm["s189k"][s] + x_tm["s219k"][s] + x_tm["s231k"][s] + x_tm["s246k"][s]
+        if all(s in x_tm[t] for t in ("s189k", "s219k", "s231k", "s246k", "s278k") for s in S):
+            for s in S:
+                x_tm["pool40_189_219_231_246_278"][s] = (
+                    x_tm["s189k"][s] + x_tm["s219k"][s] + x_tm["s231k"][s] + x_tm["s246k"][s] + x_tm["s278k"][s]
+                )
         lines.append(f"\n=== Held-Out Eval Set (toporef_xrun) Stage-B c2c TM: {xarm} (n={len(S)} chains) ===")
         means = {}
-        for tag in ("s75k", "s160k", "s189k", "s219k", "s231k", "s246k", "pool24_189_219_231", "pool32_189_219_231_246"):
+        for tag in (
+            "s75k",
+            "s160k",
+            "s189k",
+            "s219k",
+            "s231k",
+            "s246k",
+            "s278k",
+            "pool24_189_219_231",
+            "pool32_189_219_231_246",
+            "pool40_189_219_231_246_278",
+        ):
             if any(s not in x_tm[tag] for s in S):
                 continue
             rng = np.random.default_rng(0)
@@ -1058,7 +1155,7 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
             allv = np.concatenate([x_tm[tag][s] for s in S])
             mu, lo, hi = boot_ci(m, rng)
             lines.append(
-                f"  {tag:<24} samples={len(allv):4d}  TM>=0.5={int((allv>=0.5).sum()):4d}  "
+                f"  {tag:<26} samples={len(allv):4d}  TM>=0.5={int((allv>=0.5).sum()):4d}  "
                 f"chains>=0.5={int((m>=0.5).sum()):2d}/{len(S)}  mean TM={mu:.4f} [{lo:.4f}, {hi:.4f}]  "
                 f"med={np.median(m):.4f}  bestK={np.mean(b):.4f}"
             )
@@ -1068,6 +1165,9 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
             ("s246k", "s189k"),
             ("s246k", "s219k"),
             ("s246k", "s231k"),
+            ("s278k", "s75k"),
+            ("s278k", "s231k"),
+            ("s278k", "s246k"),
         ):
             if b_ in means and a_ in means:
                 rng = np.random.default_rng(0)
@@ -1089,7 +1189,7 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
             lines.append(f"\n=== 10-Target bad_afdb Benchmark ({arm}, n={len(recs)} targets) ===")
             lines.append(
                 f"{'pid':<9} {'Lq':>4} | {'cfft_hb8':>8} {'cfft_tmS':>8} {'hb_pick':>8} | "
-                f"{'s231_m8':>8} {'s246_m8':>8} {'s246_pk':>8} {'pAll_pk':>8} {'pAll_mnE':>8} {'pAll_bK':>8}"
+                f"{'s246_m8':>8} {'s278_m8':>8} {'s278_pk':>8} {'pAll_pk':>8} {'pAll_mnE':>8} {'pAll_bK':>8}"
             )
             for r in recs:
                 bs = r.get("baselines", {})
@@ -1098,7 +1198,7 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
                 hb_pk = bs.get("h_bond", {}).get("cebm_pick_tm", float("nan"))
                 lines.append(
                     f"{r['pid']:<9} {r['Lq']:>4d} | {hb8:>8.4f} {tms:>8.4f} {hb_pk:>8.4f} | "
-                    f"{r.get('s231k_mean8', np.nan):>8.4f} {r.get('s246k_mean8', np.nan):>8.4f} {r.get('s246k_cebm_pick', np.nan):>8.4f} "
+                    f"{r.get('s246k_mean8', np.nan):>8.4f} {r.get('s278k_mean8', np.nan):>8.4f} {r.get('s278k_cebm_pick', np.nan):>8.4f} "
                     f"{r.get('poolAll_cebm_pick', np.nan):>8.4f} "
                     f"{r.get('poolAll_cebm_minE', np.nan):>8.4f} "
                     f"{r.get('poolAll_bestK', np.nan):>8.4f}"
@@ -1118,6 +1218,9 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
                 ("mpnn_s246k_mean8", [r.get("s246k_mean8", np.nan) for r in recs]),
                 ("mpnn_s246k_cebm_pick", [r.get("s246k_cebm_pick", np.nan) for r in recs]),
                 ("mpnn_s246k_cebm_minE", [r.get("s246k_cebm_minE", np.nan) for r in recs]),
+                ("mpnn_s278k_mean8", [r.get("s278k_mean8", np.nan) for r in recs]),
+                ("mpnn_s278k_cebm_pick", [r.get("s278k_cebm_pick", np.nan) for r in recs]),
+                ("mpnn_s278k_cebm_minE", [r.get("s278k_cebm_minE", np.nan) for r in recs]),
                 ("mpnn_poolAll_mean", [r.get("poolAll_mean", np.nan) for r in recs]),
                 ("mpnn_poolAll_bestK", [r.get("poolAll_bestK", np.nan) for r in recs]),
                 ("mpnn_poolAll_cebm_pick", [r.get("poolAll_cebm_pick", np.nan) for r in recs]),
@@ -1175,6 +1278,14 @@ def main():
         "--ckpt_249k",
         default="/home/jupyter-chenxi/proteina_mpnn_chunk9/store/tri_v2_confind_mpnn_chunk9_seqmask25_tmsmooth/checkpoints/chk_best_contact_f1_epoch=00000615_step=000000248630-EMA.ckpt",
     )
+    ap.add_argument(
+        "--ckpt_256k",
+        default="/home/jupyter-chenxi/proteina_mpnn_chunk9/store/tri_v2_confind_mpnn_chunk9_seqmask25_tmsmooth/checkpoints/chk_epoch=00000633_step=000000255800-EMA.ckpt",
+    )
+    ap.add_argument(
+        "--ckpt_278k",
+        default="/home/jupyter-chenxi/mpnn_chunk9_eval/ckpt/chk_milestone_s278k-EMA.ckpt",
+    )
     ap.add_argument("--c2c_ckpt", default="/home/jupyter-chenxi/mpnn_chunk9_eval/ckpt/final_twin_s29000_ema_only.ckpt")
     ap.add_argument("--c2c_dataset", default="pdb_train_contact-confind_S25_max384_purge-test_cutoff-190828")
     ap.add_argument("--pack_path", default="/home/jupyter-chenxi/sse1d_data/orcd/compute/so3/002/chenxi/proteina_pack/tri_v2.pack")
@@ -1206,6 +1317,8 @@ def main():
         ("mpnn_s230k", args.ckpt_230k, False),
         ("mpnn_s246k", args.ckpt_246k, True),
         ("mpnn_s249k", args.ckpt_249k, False),
+        ("mpnn_s256k", args.ckpt_256k, False),
+        ("mpnn_s278k", args.ckpt_278k, True),
     ):
         if not os.path.exists(ck_p):
             continue
@@ -1233,7 +1346,19 @@ def main():
     has_231 = _has_dumps("mpnn_s231k", "t7", 4)
     has_246 = _has_dumps("mpnn_s246k", "t7", 4)
     has_249 = _has_dumps("mpnn_s249k", "t7", 4)
+    has_256 = _has_dumps("mpnn_s256k", "t7", 4)
+    has_278 = _has_dumps("mpnn_s278k", "t7", 4)
     pool_specs = []
+    if has_208 and has_230 and has_231 and has_246 and has_249 and has_256 and has_278:
+        pool_specs.append((
+            "mpnn_pool80_all10_cebm_t7",
+            ("mpnn_s160k", "mpnn_s189k", "mpnn_s208k", "mpnn_s219k", "mpnn_s230k", "mpnn_s231k", "mpnn_s246k", "mpnn_s249k", "mpnn_s256k", "mpnn_s278k"),
+        ))
+    if has_208 and has_230 and has_231 and has_246 and has_249 and has_278:
+        pool_specs.append((
+            "mpnn_pool72_all9_cebm_t7",
+            ("mpnn_s160k", "mpnn_s189k", "mpnn_s208k", "mpnn_s219k", "mpnn_s230k", "mpnn_s231k", "mpnn_s246k", "mpnn_s249k", "mpnn_s278k"),
+        ))
     if has_208 and has_230 and has_231 and has_246 and has_249:
         pool_specs.append((
             "mpnn_pool64_all8_cebm_t7",
@@ -1248,6 +1373,10 @@ def main():
         pool_specs.append(("mpnn_pool16_246_249_cebm_t7", ("mpnn_s246k", "mpnn_s249k")))
     if has_208 and has_230 and has_231:
         pool_specs.append(("mpnn_pool48_all6_cebm_t7", ("mpnn_s160k", "mpnn_s189k", "mpnn_s208k", "mpnn_s219k", "mpnn_s230k", "mpnn_s231k")))
+    if has_278:
+        pool_specs.append(("mpnn_s278k_cebm_t7", ("mpnn_s278k",)))
+    if has_256:
+        pool_specs.append(("mpnn_s256k_cebm_t7", ("mpnn_s256k",)))
     if has_249:
         pool_specs.append(("mpnn_s249k_cebm_t7", ("mpnn_s249k",)))
     if has_246:
@@ -1287,13 +1416,15 @@ def main():
             ("mpnn_s231k", has_231),
             ("mpnn_s246k", has_246),
             ("mpnn_s249k", has_249),
+            ("mpnn_s256k", has_256),
+            ("mpnn_s278k", has_278),
         ):
             if ok:
                 stageB_tasks.append((f"{sp}_t7_c{k}", q_file, os.path.join(args.out_dir, "dumps", f"{sp}_t7_c{k}")))
     for arm in ("equal", "self"):
         for k in range(8):
             q_file = os.path.join(args.out_dir, "chunks", f"{arm}_c{k}_q.txt")
-            for sp, ok in (("mpnn_s219k", True), ("mpnn_s231k", has_231), ("mpnn_s246k", has_246)):
+            for sp, ok in (("mpnn_s219k", True), ("mpnn_s231k", has_231), ("mpnn_s246k", has_246), ("mpnn_s278k", has_278)):
                 if ok:
                     stageB_tasks.append((f"{sp}_{arm}_c{k}", q_file, os.path.join(args.out_dir, "dumps", f"{sp}_{arm}_c{k}")))
     stageB_tasks.extend(c2c_cebm_tasks)
@@ -1333,6 +1464,7 @@ def main():
                 args.ckpt_230k,
                 args.ckpt_231k,
                 args.ckpt_246k,
+                args.ckpt_278k,
                 args.c2c_ckpt,
                 args.cebm_repo,
                 args.cebm_ckpt,
