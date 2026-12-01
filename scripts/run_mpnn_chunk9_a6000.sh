@@ -26,7 +26,11 @@ export ALIGN_W="${ALIGN_W:-0.3}"
 export MLM_W="${MLM_W:-0.0}"
 export SKIP_CONFIND_PRECOMPUTE=1
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
+export NGPUS="${NGPUS:-2}"
+export EFF_BS="${EFF_BS:-32}"
+export ACCUM="${ACCUM:-$(( EFF_BS / NGPUS ))}"
+export LIMIT_VAL_BATCHES="${LIMIT_VAL_BATCHES:-$(( 256 / NGPUS ))}"
 export NCCL_P2P_DISABLE=1
 export NCCL_IB_DISABLE=1
 export OMP_NUM_THREADS=4
@@ -55,7 +59,7 @@ for req in \
   fi
 done
 
-echo "=== Launching 4x A6000 ConFind TopoRef MPNN-Chunk9 Training ==="
+echo "=== Launching ${NGPUS}x A6000 ConFind TopoRef MPNN-Chunk9 Training (GPUs=${CUDA_VISIBLE_DEVICES}, accum=${ACCUM}, eff_bs=$(( NGPUS * ACCUM )), limit_val_batches=${LIMIT_VAL_BATCHES}) ==="
 echo "Commit: $(git rev-parse --short HEAD) ($(git branch --show-current))"
 echo "Run Name: $RUN"
 echo "Repo: $REPO_DIR"
@@ -65,11 +69,12 @@ echo "Template Pool: $TEMPLATE_POOL_DIR"
 echo "MPNN Weights: $MPNN_CKPT_PATH"
 echo "Start Time: $(date)"
 
-exec "$ENV_DIR/bin/torchrun" --standalone --nproc_per_node=4 \
+exec "$ENV_DIR/bin/torchrun" --standalone --nproc_per_node="$NGPUS" \
   proteinfoundation/train.py \
   --config_name training_contact_tri_v2_confind_mpnn_chunk9 \
-  --ngpus_per_node 4 \
+  --ngpus_per_node "$NGPUS" \
   --nnodes 1 \
-  --accumulate_grad_batches 8 \
+  --accumulate_grad_batches "$ACCUM" \
+  "opt.limit_val_batches=$LIMIT_VAL_BATCHES" \
   "run_name_=$RUN" \
   "$@"

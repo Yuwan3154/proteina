@@ -59,6 +59,57 @@ def build_epoch_plan(cluster_members: List[List[int]], lengths: List[int], batch
     return [batches[r::world] for r in range(world)]
 
 
+def reshard_epoch_plan(
+    restore: Dict,
+    n_batches: int,
+    new_world: int,
+    stepped_consumed: Optional[int] = None,
+) -> Tuple[int, Optional[List[List[List[int]]]], int]:
+    """Reshard a saved `{epoch, plan, consumed}` checkpoint payload from `len(plan)` onto `new_world`.
+
+    `build_epoch_plan` shards `padded = batches + batches[:pad]` via `padded[r::old_world]`, so interleaving
+    `[old_plan[r][i] for i in range(len_old) for r in range(old_world)]` recovers `padded` whose first `n_batches`
+    entries are the exact unique cluster batches of that epoch. Using `stepped_consumed` when provided (rewinding any
+    unstepped gradient-accumulation microbatches whose `.grad` was not saved in the checkpoint), `already = old_world * c`
+    batches were completed across all old ranks and `flat[already:n_batches]` are the remaining unconsumed cluster
+    batches of that epoch.
+    """
+    epoch = int(restore["epoch"])
+    old_plan = restore["plan"]
+    old_world = len(old_plan)
+    assert old_world >= 1 and new_world >= 1, (old_world, new_world)
+    len_old = len(old_plan[0])
+    assert all(len(p) == len_old for p in old_plan), [len(p) for p in old_plan]
+    n_per_rank_new = -(-n_batches // new_world)
+
+    raw_consumed = int(restore["consumed"]) if stepped_consumed is None else int(stepped_consumed)
+    c_old = min(max(0, raw_consumed), len_old)
+    if old_world == new_world and stepped_consumed is None:
+        return epoch, old_plan, c_old
+
+    flat = [old_plan[r][i] for i in range(len_old) for r in range(old_world)]
+    already = old_world * c_old
+    if already >= n_batches:
+        return epoch + 1, None, n_per_rank_new
+
+    rem_unique = flat[already:n_batches]
+    rem_per_rank = -(-len(rem_unique) // new_world)
+    pad_rem = rem_per_rank * new_world - len(rem_unique)
+    rem_padded = rem_unique + flat[:pad_rem]
+    rem_shards = [rem_padded[r::new_world] for r in range(new_world)]
+
+    new_consumed = n_per_rank_new - rem_per_rank
+    assert 0 <= new_consumed < n_per_rank_new, (new_consumed, n_per_rank_new)
+    need_prefix = new_consumed * new_world
+    prefix_pool = (flat * -(-max(1, need_prefix) // len(flat)))[:need_prefix] if need_prefix > 0 else []
+    new_plan = [
+        (prefix_pool[r::new_world] if need_prefix > 0 else []) + rem_shards[r]
+        for r in range(new_world)
+    ]
+    assert len(new_plan) == new_world and all(len(p) == n_per_rank_new for p in new_plan)
+    return epoch, new_plan, new_consumed
+
+
 class EpochBatchPlanSampler(Sampler[List[int]]):
     """batch_sampler over a per-epoch plan. It advances its OWN epoch: every iterator that is STARTED (first next())
     after the first one starts the next epoch. Lightning 2.5 never calls set_epoch on a batch sampler (only on dataloader.sampler), and it builds exactly
@@ -67,7 +118,10 @@ class EpochBatchPlanSampler(Sampler[List[int]]):
 
     State for checkpoints: state_dict() -> {epoch, plan, consumed}; plan is the full all-rank plan of the current
     epoch (so a resume never depends on rebuilding it), consumed is the number of THIS rank's batches already trained
-    in that epoch (from the trainer's progress at save time).
+    in that epoch (from the trainer's progress at save time). When resumed onto a different DDP world size (e.g. 4 GPUs
+    -> 2 GPUs with doubled accumulate_grad_batches), `reshard_epoch_plan` partitions the remaining unconsumed cluster
+    batches of that epoch across the new world size without duplicating already-stepped clusters or dropping remaining
+    ones.
 
     Without a saved plan (a fresh run, or a checkpoint written before this sampler existed), the first started iterator
     asks position_fn() for (epoch, batches already trained in it) -- the trainer's restored counters -- so the plan's
@@ -84,9 +138,24 @@ class EpochBatchPlanSampler(Sampler[List[int]]):
         self.n_per_rank = -(-self.n_batches // self.world)  # the same every epoch: one member per cluster
         self.epoch, self.plan, self.skip, self._started = 0, None, 0, False
         self.position_fn = position_fn if restore is None else None
+        self.resharded_from_world: Optional[int] = None
+        self.synced_consumed: Optional[int] = None
         if restore is not None:
-            assert len(restore["plan"]) == self.world, (len(restore["plan"]), self.world)
-            self._set_position(int(restore["epoch"]), int(restore["consumed"]), restore["plan"])
+            old_world = len(restore["plan"])
+            stepped_consumed = restore.get("_stepped_consumed")
+            if old_world == self.world and stepped_consumed is None:
+                self.synced_consumed = int(restore["consumed"])
+                self._set_position(int(restore["epoch"]), int(restore["consumed"]), restore["plan"])
+            else:
+                ep, pl, new_c = reshard_epoch_plan(
+                    restore, self.n_batches, self.world, stepped_consumed=stepped_consumed
+                )
+                self.resharded_from_world = old_world
+                self.synced_consumed = new_c
+                if pl is None:
+                    self.epoch, self.plan, self.skip = ep, None, 0
+                else:
+                    self._set_position(ep, new_c, pl)
 
     def _set_position(self, epoch: int, consumed: int, plan=None):
         self.epoch, self.plan, self.skip = epoch, plan, consumed

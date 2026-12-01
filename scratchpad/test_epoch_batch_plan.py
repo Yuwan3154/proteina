@@ -92,13 +92,35 @@ def test_sampler_state():
     q = ebp.EpochBatchPlanSampler(CLUSTERS, LENGTHS, 3, EDGES, 0, 1, 2, position_fn=lambda: (7, len(s)))
     assert list(q) == ebp.build_epoch_plan(CLUSTERS, LENGTHS, 3, EDGES, 0, 8, 2)[1] and q.epoch == 8
     assert s.n_batches == -(-N_CLUSTERS // 3)
-    try:
-        ebp.EpochBatchPlanSampler(CLUSTERS, LENGTHS, 3, EDGES, 0, 0, 4, restore=st)
-        raise SystemExit("FAIL: world-size mismatch restored")
-    except AssertionError:
-        pass
+    # Cross-world resharding: 2 -> 4 and 4 -> 2 preserve exact remaining unique batches, then advance cleanly to next epoch
+    s4 = ebp.EpochBatchPlanSampler(CLUSTERS, LENGTHS, 1, EDGES, 0, 0, 4)
+    _ = list(s4)  # epoch 0
+    st4 = s4.state_dict(consumed=100)  # 4 * 100 = 400 consumed out of 997 unique batches
+    r2_0 = ebp.EpochBatchPlanSampler(CLUSTERS, LENGTHS, 1, EDGES, 0, 0, 2, restore=st4)
+    r2_1 = ebp.EpochBatchPlanSampler(CLUSTERS, LENGTHS, 1, EDGES, 0, 1, 2, restore=st4)
+    rem0, rem1 = list(r2_0), list(r2_1)
+    assert len(rem0) == len(rem1) and r2_0.synced_consumed + len(rem0) == r2_0.n_per_rank
+    already_4 = {b[0] for r in range(4) for b in st4["plan"][r][:100]}
+    rem_union = {b[0] for b in rem0 + rem1}
+    full_e0 = {b[0] for r in range(4) for b in st4["plan"][r]}
+    assert len(already_4) == 400 and already_4 & rem_union <= {st4["plan"][0][0][0]}  # only 1 tail world-pad allowed
+    assert (already_4 | rem_union) == full_e0, (len(already_4 | rem_union), len(full_e0))
+    # Next iterator on r2_0 / r2_1 starts epoch 1 cleanly at world=2
+    assert list(r2_0) == ebp.build_epoch_plan(CLUSTERS, LENGTHS, 1, EDGES, 0, 1, 2)[0] and r2_0.epoch == 1
+    assert list(r2_1) == ebp.build_epoch_plan(CLUSTERS, LENGTHS, 1, EDGES, 0, 1, 2)[1] and r2_1.epoch == 1
+    # Reverse direction: 2 -> 4 mid-epoch
+    st2 = r2_0.state_dict(consumed=60)  # 2 * 60 = 120 consumed out of 997 in epoch 1
+    r4s = [ebp.EpochBatchPlanSampler(CLUSTERS, LENGTHS, 1, EDGES, 0, rk, 4, restore=st2) for rk in range(4)]
+    rems4 = [list(x) for x in r4s]
+    assert len({len(x) for x in rems4}) == 1 and r4s[0].synced_consumed + len(rems4[0]) == r4s[0].n_per_rank
+    already_2 = {b[0] for r in range(2) for b in st2["plan"][r][:60]}
+    rem4_union = {b[0] for sub in rems4 for b in sub}
+    full_e1 = {b[0] for r in range(2) for b in st2["plan"][r]}
+    assert (already_2 | rem4_union) == full_e1
+    assert [list(x) for x in r4s] == ebp.build_epoch_plan(CLUSTERS, LENGTHS, 1, EDGES, 0, 2, 4)
     print(f"PASS each pass advances the epoch (len {len(s)} constant); restore at k yields batches k..end, then the "
-          "next epoch; restore at the end starts the next epoch; world-size mismatch refused; without a saved plan the first iterator takes (epoch, position) from position_fn")
+          "next epoch; restore at the end starts the next epoch; cross-world resharding (4->2 and 2->4) preserves exact "
+          "cluster coverage and advances cleanly; without a saved plan the first iterator takes (epoch, position) from position_fn")
 
 
 if __name__ == "__main__":

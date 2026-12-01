@@ -195,6 +195,7 @@ class BaseLightningDataModule(L.LightningDataModule, ABC):
             # checkpoint (measured, scratchpad/test_epoch_batch_plan_resume.py); equal on every rank by construction
             done = self.trainer.fit_loop.epoch_loop.batch_progress.current.processed
             plan = self._train_plan_sampler.state_dict(consumed=done)
+            plan["accumulate_grad_batches"] = int(self.trainer.accumulate_grad_batches)
             assert plan["epoch"] == self.trainer.current_epoch, (plan["epoch"], self.trainer.current_epoch)
             out["train_epoch_plan"] = plan
         return out
@@ -486,18 +487,91 @@ class BaseLightningDataModule(L.LightningDataModule, ABC):
             members = [[idx[s] for s in seqs] for seqs in cluster_sampler.clusterid_to_seqid_mapping.values()]
         dist = torch.distributed.is_available() and torch.distributed.is_initialized()
         rank, world = (torch.distributed.get_rank(), torch.distributed.get_world_size()) if dist else (0, 1)
-        if self._train_plan_restore is not None:
-            r = self._train_plan_restore
-            logger.info(f"[epoch_batch_plan] resuming epoch {r['epoch']} after {r['consumed']} of this rank's batches "
-                        f"(Lightning's 'dataloader is not resumable' warning does not apply: the plan resumes)")
         # kept (not cleared): configure_optimizers builds one loader for len() before Lightning builds the real one
         def position():
             tr = self.trainer
             return int(tr.current_epoch), int(tr.fit_loop.epoch_loop.batch_progress.current.processed)
 
-        return EpochBatchPlanSampler(members, self._dataset_lengths(dataset), self.batch_size,
-                                     self.epoch_batch_plan_len_edges, self.cluster_sampler_seed, rank, world,
-                                     restore=self._train_plan_restore, position_fn=position)
+        restore_arg = self._train_plan_restore
+        tr = getattr(self, "trainer", None)
+        el = getattr(getattr(tr, "fit_loop", None), "epoch_loop", None) if tr is not None else None
+        loops_restored = bool(el is not None and getattr(el, "restarting", False))
+        if restore_arg is not None:
+            r = dict(restore_arg)
+            old_world = len(r["plan"])
+            if old_world != world and loops_restored:
+                old_processed = int(el.batch_progress.current.processed)
+                optim_cur = int(el.automatic_optimization.optim_progress.optimizer.step.current.completed)
+                accum_new = max(1, int(getattr(tr, "accumulate_grad_batches", 1) or 1))
+                accum_old = r.get("accumulate_grad_batches")
+                if accum_old is None and (world * accum_new) % old_world == 0:
+                    cand = (world * accum_new) // old_world
+                    if cand >= 1 and optim_cur * cand <= old_processed < (optim_cur + 1) * cand:
+                        accum_old = cand
+                if accum_old is not None and int(accum_old) >= 1:
+                    accum_old = int(accum_old)
+                    stepped_old = optim_cur * accum_old
+                    if 0 <= old_processed - stepped_old < accum_old and old_processed < len(r["plan"][0]):
+                        r["_stepped_consumed"] = stepped_old
+            restore_arg = r
+
+        sampler = EpochBatchPlanSampler(
+            members,
+            self._dataset_lengths(dataset),
+            self.batch_size,
+            self.epoch_batch_plan_len_edges,
+            self.cluster_sampler_seed,
+            rank,
+            world,
+            restore=restore_arg,
+            position_fn=position,
+        )
+
+        if restore_arg is not None:
+            old_world = len(restore_arg["plan"])
+            if old_world == world:
+                logger.info(
+                    f"[epoch_batch_plan] resuming epoch {restore_arg['epoch']} after {restore_arg['consumed']} "
+                    f"of this rank's batches (Lightning's 'dataloader is not resumable' warning does not apply: the plan resumes)"
+                )
+            elif loops_restored:
+                new_c = int(sampler.synced_consumed)
+                in_batch_end = el.batch_progress.current.processed > el.batch_progress.current.completed
+                el.batch_progress.current.ready = new_c
+                el.batch_progress.current.started = new_c
+                el.batch_progress.current.processed = new_c
+                el.batch_progress.current.completed = max(0, new_c - (1 if in_batch_end else 0))
+                el.batch_progress.is_last_batch = new_c >= sampler.n_per_rank
+                vcb_new = getattr(tr, "val_check_interval", None)
+                if (
+                    isinstance(vcb_new, int)
+                    and vcb_new > 0
+                    and getattr(tr, "check_val_every_n_epoch", None) is None
+                    and el.batch_progress.total.ready > 0
+                ):
+                    old_total = int(el.batch_progress.total.processed)
+                    accum_new = max(1, int(getattr(tr, "accumulate_grad_batches", 1) or 1))
+                    accum_old = restore_arg.get("accumulate_grad_batches")
+                    if accum_old is None and (world * accum_new) % old_world == 0:
+                        accum_old = (world * accum_new) // old_world
+                    if accum_old and int(accum_old) >= 1 and vcb_new % accum_new == 0:
+                        val_every_steps = vcb_new // accum_new
+                        vcb_old = val_every_steps * int(accum_old)
+                        steps_since_val = (old_total % vcb_old) // int(accum_old)
+                        total_in_batch_end = el.batch_progress.total.processed > el.batch_progress.total.completed
+                        aligned_total = (old_total // vcb_new) * vcb_new + steps_since_val * accum_new
+                        if aligned_total == 0 and old_total >= vcb_old:
+                            aligned_total = vcb_new
+                        el.batch_progress.total.ready = aligned_total
+                        el.batch_progress.total.started = aligned_total
+                        el.batch_progress.total.processed = aligned_total
+                        el.batch_progress.total.completed = max(0, aligned_total - (1 if total_in_batch_end else 0))
+                logger.info(
+                    f"[epoch_batch_plan] resharded saved epoch {restore_arg['epoch']} plan from world={old_world} "
+                    f"(consumed={restore_arg['consumed']}, stepped={restore_arg.get('_stepped_consumed', restore_arg['consumed'])}) "
+                    f"-> world={world} (synced_consumed={new_c}/{sampler.n_per_rank}, remaining={sampler.n_per_rank - new_c}/rank)"
+                )
+        return sampler
 
     def _make_cat_pair_sampler(self, dataset, shard: bool):
         raise NotImplementedError(f"{type(self).__name__} does not provide a cat-pair sampler")

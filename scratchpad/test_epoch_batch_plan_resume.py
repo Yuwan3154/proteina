@@ -73,9 +73,38 @@ class DM(L.LightningDataModule):
             self.sampler = SeededOrder(rank, world)
             return DataLoader(Idx(), sampler=self.sampler, batch_size=BS, num_workers=2, persistent_workers=True)
         tr = self.trainer
+        el = getattr(getattr(tr, "fit_loop", None), "epoch_loop", None)
+        loops_restored = bool(el is not None and getattr(el, "restarting", False))
+        restore_arg = self.restore
+        if restore_arg is not None:
+            r = dict(restore_arg)
+            old_world = len(r["plan"])
+            if old_world != world and loops_restored:
+                old_processed = int(el.batch_progress.current.processed)
+                optim_cur = int(el.automatic_optimization.optim_progress.optimizer.step.current.completed)
+                accum_new = max(1, int(getattr(tr, "accumulate_grad_batches", 1) or 1))
+                accum_old = r.get("accumulate_grad_batches")
+                if accum_old is None and (world * accum_new) % old_world == 0:
+                    cand = (world * accum_new) // old_world
+                    if cand >= 1 and optim_cur * cand <= old_processed < (optim_cur + 1) * cand:
+                        accum_old = cand
+                if accum_old is not None and int(accum_old) >= 1:
+                    accum_old = int(accum_old)
+                    stepped_old = optim_cur * accum_old
+                    if 0 <= old_processed - stepped_old < accum_old and old_processed < len(r["plan"][0]):
+                        r["_stepped_consumed"] = stepped_old
+            restore_arg = r
         self.sampler = ebp.EpochBatchPlanSampler(
-            CLUSTERS, LENGTHS, BS, EDGES, 0, rank, world, restore=self.restore,
+            CLUSTERS, LENGTHS, BS, EDGES, 0, rank, world, restore=restore_arg,
             position_fn=lambda: (tr.current_epoch, tr.fit_loop.epoch_loop.batch_progress.current.processed))
+        if restore_arg is not None and len(restore_arg["plan"]) != world and loops_restored:
+            new_c = int(self.sampler.synced_consumed)
+            in_batch_end = el.batch_progress.current.processed > el.batch_progress.current.completed
+            el.batch_progress.current.ready = new_c
+            el.batch_progress.current.started = new_c
+            el.batch_progress.current.processed = new_c
+            el.batch_progress.current.completed = max(0, new_c - (1 if in_batch_end else 0))
+            el.batch_progress.is_last_batch = new_c >= self.sampler.n_per_rank
         return DataLoader(Idx(), batch_sampler=self.sampler, num_workers=2, persistent_workers=True)
 
     def state_dict(self):
@@ -83,6 +112,7 @@ class DM(L.LightningDataModule):
             return {}
         bp = self.trainer.fit_loop.epoch_loop.batch_progress.current
         st = self.sampler.state_dict(consumed=bp.processed)
+        st["accumulate_grad_batches"] = int(self.trainer.accumulate_grad_batches)
         assert st["epoch"] == self.trainer.current_epoch, (st["epoch"], self.trainer.current_epoch)
         return {"plan_state": st}
 
@@ -126,7 +156,7 @@ class Counters(Callback):
               f"processed={c.processed} completed={c.completed}")
 
 
-def run(kind, d, log, kill=None, ckpt=None, devices=1):
+def run(kind, d, log, kill=None, ckpt=None, devices=1, accum=ACCUM):
     kind = "plan" if kind == "legacy" else kind
     cb = [ModelCheckpoint(dirpath=d, every_n_train_steps=3, save_top_k=-1, save_last=False), Counters()]
     max_steps = -1
@@ -134,7 +164,7 @@ def run(kind, d, log, kill=None, ckpt=None, devices=1):
         cb.append(Kill(kill))
     elif kill is not None:
         max_steps = kill
-    tr = L.Trainer(max_epochs=2, max_steps=max_steps, accumulate_grad_batches=ACCUM, callbacks=cb, logger=False,
+    tr = L.Trainer(max_epochs=2, max_steps=max_steps, accumulate_grad_batches=accum, callbacks=cb, logger=False,
                    enable_progress_bar=False, enable_model_summary=False, use_distributed_sampler=False,
                    accelerator="cpu", devices=devices, strategy="ddp_spawn" if devices > 1 else "auto",
                    num_sanity_val_steps=0)
@@ -206,6 +236,23 @@ def main():
             legacy_ok = legacy_ok and r_ok
         ok = ok and legacy_ok
         shutil.rmtree(d)
+
+    # Cross-world Lightning resume (4 -> 2 with accum 2 -> 4, preserving effective batch size = 16):
+    if int(os.environ.get("PLAN_TEST_CROSS_WORLD", "0")) == 1:
+        d = tempfile.mkdtemp()
+        run("plan", os.path.join(d, "w4"), os.path.join(d, "w4.jsonl"), kill=3, devices=4, accum=2)
+        ck4 = os.path.join(d, "w4", [f for f in os.listdir(os.path.join(d, "w4")) if "step=3" in f][0])
+        run("plan", os.path.join(d, "w2"), os.path.join(d, "w2.jsonl"), ckpt=ck4, devices=2, accum=4)
+        A_e0 = [tuple(x["ids"]) for r in range(4) for x in read(os.path.join(d, f"w4.jsonl.r{r}")) if x["step"] < 3 and x["epoch"] == 0]
+        B_e0 = [tuple(x["ids"]) for r in range(2) for x in read(os.path.join(d, f"w2.jsonl.r{r}")) if x["epoch"] == 0]
+        B_e1 = [tuple(x["ids"]) for r in range(2) for x in read(os.path.join(d, f"w2.jsonl.r{r}")) if x["epoch"] == 1]
+        full_e0 = {tuple(b) for sub in ebp.build_epoch_plan(CLUSTERS, LENGTHS, BS, EDGES, 0, 0, 4) for b in sub}
+        full_e1 = {tuple(b) for sub in ebp.build_epoch_plan(CLUSTERS, LENGTHS, BS, EDGES, 0, 1, 2) for b in sub}
+        cw_ok = (set(A_e0) | set(B_e0)) == full_e0 and len(set(A_e0) & set(B_e0)) == 0 and set(B_e1) == full_e1
+        print(f"cross-world 4->2 (accum 2->4): e0 A={len(A_e0)} + B={len(B_e0)} covers all {len(full_e0)} batches with 0 overlap, e1={len(B_e1)} exact: {cw_ok}")
+        ok = ok and cw_ok
+        shutil.rmtree(d)
+
     print("PLAN RESUME EXACT" if ok else "PLAN RESUME NOT EXACT")
     sys.exit(0 if ok else 1)
 
