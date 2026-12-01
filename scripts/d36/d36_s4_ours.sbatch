@@ -25,6 +25,9 @@
 #      when the native has unresolved residues; the pipeline can still exit 0, so check every target's
 #      af2rank_scores CSV). Resubmit those targets alone (CSV with only them, same OUT) and record the list.
 #   4. CIF_DIR is a variable (default = the D36f dir) because the v3 natives live in a separate symlink dir.
+#      QFD=1 also passes --rerun_analysis (W17): the crashed QFD=0 run already wrote proteina_analysis/
+#      analysis_summary_<pid>.json, so tar-mode step 5 treats the target as complete and skips it (smoke 6366677:
+#      no af2rank_summary json, no gdt_* columns); --rerun_analysis reruns step 5 only (run_prediction_pipeline.py).
 #   5. SMOKE=1 (W17) runs the same command on config *_unified_c8smoke2 (= the base yaml with nsamples_per_len 8,
 #      committed in 04afb84) so a smoke writes to its own inference/<config>/ dir; it requires NSAMP=8. SMOKE=0
 #      (default) = production config *_unified_v3.
@@ -67,12 +70,12 @@ case "$CUEQ_MULT" in
   *) echo "CUEQ_MULT must be 0 or 1, got $CUEQ_MULT"; exit 2 ;;
 esac
 case "$QFD" in
-  0) unset PROTEINA_AF2RANK_QUERY_FROM_DATASET ;;
-  1) export PROTEINA_AF2RANK_QUERY_FROM_DATASET=1 ;;
+  0) unset PROTEINA_AF2RANK_QUERY_FROM_DATASET; RERUN=() ;;
+  1) export PROTEINA_AF2RANK_QUERY_FROM_DATASET=1; RERUN=(--rerun_analysis) ;;
   *) echo "QFD must be 0 or 1, got $QFD"; exit 2 ;;
 esac
 
-echo "HOST=$(hostname) HEAD=$(git rev-parse --short HEAD) CSV=$CSV NSAMP=$PROTEINA_NSAMPLES_PER_PROTEIN OUT=$OUT C=$C CIF_DIR=$CIF_DIR CUEQ_MULT=$CUEQ_MULT QFD=$QFD KFLAGS=${KFLAGS[*]} START=$(date)"
+echo "HOST=$(hostname) HEAD=$(git rev-parse --short HEAD) CSV=$CSV NSAMP=$PROTEINA_NSAMPLES_PER_PROTEIN OUT=$OUT C=$C CIF_DIR=$CIF_DIR CUEQ_MULT=$CUEQ_MULT QFD=$QFD RERUN=${RERUN[*]} KFLAGS=${KFLAGS[*]} START=$(date)"
 python proteinfoundation/prediction_pipeline/run_prediction_pipeline.py \
     --dataset_file "$CSV" --id_col pdb --tms_col tm_score \
     --cif_dir "$CIF_DIR" \
@@ -95,7 +98,8 @@ python proteinfoundation/prediction_pipeline/run_prediction_pipeline.py \
     "${KFLAGS[@]}" \
     --proteinebm_batch_size 16 \
     --proteina_force_compile \
-    --direct_python --num_gpus 2
+    --direct_python --num_gpus 2 \
+    "${RERUN[@]}"
 rc=$?
 echo "D36S4_OURS_EXIT=$rc END=$(date)"
 exit $rc
