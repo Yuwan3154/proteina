@@ -441,7 +441,9 @@ def build_input_feats_from_pdb(
     n_res = atom_positions.shape[0]
     residue_mask = torch.ones((1, n_res), dtype=torch.float32, device=device)
     chain_encoding = torch.zeros((1, n_res), dtype=torch.long, device=device)
-    external_contacts = torch.zeros((1, n_res), dtype=torch.long, device=device)
+    # full chain = "no contact outside the chain": 1 for 3-way contact embeddings (pAE-head training, ebm.py default), else 0
+    ec_value = 1 if getattr(get_ebm(model).config, "num_contact_embeddings", 2) == 3 else 0
+    external_contacts = torch.full((1, n_res), ec_value, dtype=torch.long, device=device)
 
     if get_ebm(model).diffuse_sidechain:
         # Flatten atom37 -> augment -> reshape to [B, N, 37*3]
