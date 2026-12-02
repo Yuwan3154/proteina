@@ -632,6 +632,7 @@ def q_bad_afdb_worker(
     ckpt_246k,
     ckpt_278k,
     ckpt_285k,
+    ckpt_300k,
     c2c_ckpt,
     cebm_repo,
     cebm_ckpt,
@@ -673,6 +674,7 @@ def q_bad_afdb_worker(
         "s246k": (ckpt_246k, "246"),
         "s278k": (ckpt_278k, "278"),
         "s285k": (ckpt_285k, "285"),
+        "s300k": (ckpt_300k, "300"),
     }
     models = {}
 
@@ -876,6 +878,8 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
         ("s278k", "mpnn_s278k"),
         ("s280k", "mpnn_s280k"),
         ("s285k", "mpnn_s285k"),
+        ("s296k", "mpnn_s296k"),
+        ("s300k", "mpnn_s300k"),
     ):
         for arm, n_c in (("t7", 4), ("equal", 8), ("self", 8)):
             for c in range(n_c):
@@ -917,13 +921,15 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
                 a189 = np.array([np.mean(stageA_data[f"{arm}{mkey}"]["s189k"][s]) for s in S])
                 a219 = np.array([np.mean(stageA_data[f"{arm}{mkey}"]["s219k"][s]) for s in S])
                 extra_strs = []
-                for xtag in ("s208k", "s230k", "s231k", "s246k", "s249k", "s256k", "s278k", "s280k", "s285k"):
+                for xtag in ("s208k", "s230k", "s231k", "s246k", "s249k", "s256k", "s278k", "s280k", "s285k", "s296k", "s300k"):
                     if xtag in stageA_data[arm] and all(s in stageA_data[f"{arm}{mkey}"][xtag] for s in S):
                         ax = np.array([np.mean(stageA_data[f"{arm}{mkey}"][xtag][s]) for s in S])
                         extra_strs.append(f"{xtag}: {np.mean(ax):.4f} (med {np.median(ax):.4f})")
                 ext_part = (" | " + " | ".join(extra_strs)) if extra_strs else ""
-                top_tag = "s285k" if ("s285k" in stageA_data[arm] and all(s in stageA_data[f"{arm}{mkey}"]["s285k"] for s in S)) else (
-                    "s278k" if ("s278k" in stageA_data[arm] and all(s in stageA_data[f"{arm}{mkey}"]["s278k"] for s in S)) else "s246k"
+                top_tag = "s300k" if ("s300k" in stageA_data[arm] and all(s in stageA_data[f"{arm}{mkey}"]["s300k"] for s in S)) else (
+                    "s285k" if ("s285k" in stageA_data[arm] and all(s in stageA_data[f"{arm}{mkey}"]["s285k"] for s in S)) else (
+                        "s278k" if ("s278k" in stageA_data[arm] and all(s in stageA_data[f"{arm}{mkey}"]["s278k"] for s in S)) else "s246k"
+                    )
                 )
                 atop = np.array([np.mean(stageA_data[f"{arm}{mkey}"][top_tag][s]) for s in S])
                 mutop, lotop, hitop = boot_ci(atop, rng)
@@ -955,6 +961,8 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
         ("s278k", "mpnn_s278k_t7"),
         ("s280k", "mpnn_s280k_t7"),
         ("s285k", "mpnn_s285k_t7"),
+        ("s296k", "mpnn_s296k_t7"),
+        ("s300k", "mpnn_s300k_t7"),
     ):
         for c in range(4):
             p = os.path.join(sb_dir, f"{prefix}_c{c}.jsonl")
@@ -968,6 +976,7 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
         ("pool16_230_231_mean", ("s230k", "s231k")),
         ("pool16_246_249_mean", ("s246k", "s249k")),
         ("pool24_246_278_285_mean", ("s246k", "s278k", "s285k")),
+        ("pool32_246_278_285_300_mean", ("s246k", "s278k", "s285k", "s300k")),
         ("pool32_160_189_208_219_mean", ("s160k", "s189k", "s208k", "s219k")),
         ("pool48_all6_mean", ("s160k", "s189k", "s208k", "s219k", "s230k", "s231k")),
         ("pool56_all7_mean", ("s160k", "s189k", "s208k", "s219k", "s230k", "s231k", "s246k")),
@@ -975,6 +984,8 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
         ("pool72_all9_mean", ("s160k", "s189k", "s208k", "s219k", "s230k", "s231k", "s246k", "s249k", "s278k")),
         ("pool80_peak10_mean", ("s160k", "s189k", "s208k", "s219k", "s230k", "s231k", "s246k", "s249k", "s278k", "s285k")),
         ("pool88_peak11_mean", ("s160k", "s189k", "s208k", "s219k", "s230k", "s231k", "s246k", "s249k", "s278k", "s280k", "s285k")),
+        ("pool96_peak12_mean", ("s160k", "s189k", "s208k", "s219k", "s230k", "s231k", "s246k", "s249k", "s278k", "s280k", "s285k", "s300k")),
+        ("pool104_peak13_mean", ("s160k", "s189k", "s208k", "s219k", "s230k", "s231k", "s246k", "s249k", "s278k", "s280k", "s285k", "s296k", "s300k")),
     ):
         if all(t in tm_by_arm for t in tags):
             common = set.intersection(*(set(tm_by_arm[t].keys()) for t in tags))
@@ -996,9 +1007,12 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
         ("s278k", "mpnn_s278k_cebm_t7"),
         ("s280k", "mpnn_s280k_cebm_t7"),
         ("s285k", "mpnn_s285k_cebm_t7"),
+        ("s296k", "mpnn_s296k_cebm_t7"),
+        ("s300k", "mpnn_s300k_cebm_t7"),
         ("pool16_230_231", "mpnn_pool16_230_231_cebm_t7"),
         ("pool16_246_249", "mpnn_pool16_246_249_cebm_t7"),
         ("pool24_246_278_285", "mpnn_pool24_246_278_285_cebm_t7"),
+        ("pool32_246_278_285_300", "mpnn_pool32_246_278_285_300_cebm_t7"),
         ("pool32_160_189_208_219", "mpnn_pool32_160_189_208_219_cebm_t7"),
         ("pool48_all6", "mpnn_pool48_all6_cebm_t7"),
         ("pool56_all7", "mpnn_pool56_all7_cebm_t7"),
@@ -1007,6 +1021,8 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
         ("pool80_all10", "mpnn_pool80_all10_cebm_t7"),
         ("pool80_peak10", "mpnn_pool80_peak10_cebm_t7"),
         ("pool88_peak11", "mpnn_pool88_peak11_cebm_t7"),
+        ("pool96_peak12", "mpnn_pool96_peak12_cebm_t7"),
+        ("pool104_peak13", "mpnn_pool104_peak13_cebm_t7"),
     ):
         for c in range(4):
             p = os.path.join(sb_dir, f"{prefix}_c{c}.jsonl")
@@ -1038,11 +1054,16 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
                 "s278k",
                 "s280k",
                 "s285k",
+                "s296k",
+                "s300k",
                 "pool24_246_278_285_mean",
+                "pool32_246_278_285_300_mean",
                 "pool56_all7_mean",
                 "pool72_all9_mean",
                 "pool80_peak10_mean",
                 "pool88_peak11_mean",
+                "pool96_peak12_mean",
+                "pool104_peak13_mean",
                 "s75k_cebm_pick",
                 "s189k_cebm_pick",
                 "s208k_cebm_pick",
@@ -1058,8 +1079,14 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
                 "s280k_cebm_minE",
                 "s285k_cebm_pick",
                 "s285k_cebm_minE",
+                "s296k_cebm_pick",
+                "s296k_cebm_minE",
+                "s300k_cebm_pick",
+                "s300k_cebm_minE",
                 "pool24_246_278_285_cebm_pick",
                 "pool24_246_278_285_cebm_minE",
+                "pool32_246_278_285_300_cebm_pick",
+                "pool32_246_278_285_300_cebm_minE",
                 "pool48_all6_cebm_pick",
                 "pool56_all7_cebm_pick",
                 "pool56_all7_cebm_minE",
@@ -1073,6 +1100,12 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
                 "pool88_peak11_cebm_pick",
                 "pool88_peak11_cebm_minE",
                 "pool88_peak11_cebm_final",
+                "pool96_peak12_cebm_pick",
+                "pool96_peak12_cebm_minE",
+                "pool96_peak12_cebm_final",
+                "pool104_peak13_cebm_pick",
+                "pool104_peak13_cebm_minE",
+                "pool104_peak13_cebm_final",
             ):
                 if arm_name not in tm_by_arm or any(s not in tm_by_arm[arm_name] for s in S):
                     continue
@@ -1097,13 +1130,23 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
                 ("s285k_cebm_pick", "s75k"),
                 ("s285k_cebm_pick", "s246k_cebm_pick"),
                 ("s285k_cebm_pick", "s278k_cebm_pick"),
+                ("s300k", "s75k"),
+                ("s300k", "s278k"),
+                ("s300k", "s285k"),
+                ("s300k_cebm_pick", "s75k"),
+                ("s300k_cebm_pick", "s285k_cebm_pick"),
                 ("pool24_246_278_285_cebm_pick", "s75k"),
+                ("pool32_246_278_285_300_cebm_pick", "s75k"),
                 ("pool56_all7_cebm_pick", "s75k"),
                 ("pool72_all9_cebm_pick", "s75k"),
                 ("pool80_peak10_cebm_pick", "s75k"),
                 ("pool88_peak11_cebm_pick", "s75k"),
+                ("pool96_peak12_cebm_pick", "s75k"),
+                ("pool104_peak13_cebm_pick", "s75k"),
                 ("pool80_peak10_cebm_pick", "pool56_all7_cebm_pick"),
                 ("pool88_peak11_cebm_pick", "pool72_all9_cebm_pick"),
+                ("pool96_peak12_cebm_pick", "pool72_all9_cebm_pick"),
+                ("pool104_peak13_cebm_pick", "pool72_all9_cebm_pick"),
             ):
                 if b_ in means and a_ in means:
                     rng = np.random.default_rng(0)
@@ -1125,6 +1168,7 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
             ("s246k", f"mpnn_s246k_{xarm}"),
             ("s278k", f"mpnn_s278k_{xarm}"),
             ("s285k", f"mpnn_s285k_{xarm}"),
+            ("s300k", f"mpnn_s300k_{xarm}"),
         ):
             for c in range(8):
                 p = os.path.join(sb_dir, f"{prefix}_c{c}.jsonl")
@@ -1152,6 +1196,11 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
                 x_tm["pool48_189_219_231_246_278_285"][s] = (
                     x_tm["s189k"][s] + x_tm["s219k"][s] + x_tm["s231k"][s] + x_tm["s246k"][s] + x_tm["s278k"][s] + x_tm["s285k"][s]
                 )
+        if all(s in x_tm[t] for t in ("s189k", "s219k", "s231k", "s246k", "s278k", "s285k", "s300k") for s in S):
+            for s in S:
+                x_tm["pool56_189_219_231_246_278_285_300"][s] = (
+                    x_tm["s189k"][s] + x_tm["s219k"][s] + x_tm["s231k"][s] + x_tm["s246k"][s] + x_tm["s278k"][s] + x_tm["s285k"][s] + x_tm["s300k"][s]
+                )
         lines.append(f"\n=== Held-Out Eval Set (toporef_xrun) Stage-B c2c TM: {xarm} (n={len(S)} chains) ===")
         means = {}
         for tag in (
@@ -1163,10 +1212,12 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
             "s246k",
             "s278k",
             "s285k",
+            "s300k",
             "pool24_189_219_231",
             "pool32_189_219_231_246",
             "pool40_189_219_231_246_278",
             "pool48_189_219_231_246_278_285",
+            "pool56_189_219_231_246_278_285_300",
         ):
             if any(s not in x_tm[tag] for s in S):
                 continue
@@ -1190,6 +1241,10 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
             ("s285k", "s231k"),
             ("s285k", "s246k"),
             ("s285k", "s278k"),
+            ("s300k", "s75k"),
+            ("s300k", "s246k"),
+            ("s300k", "s278k"),
+            ("s300k", "s285k"),
         ):
             if b_ in means and a_ in means:
                 rng = np.random.default_rng(0)
@@ -1246,6 +1301,9 @@ def summarize_s219k(out_dir, bad_afdb_bundle=None):
                 ("mpnn_s285k_mean8", [r.get("s285k_mean8", np.nan) for r in recs]),
                 ("mpnn_s285k_cebm_pick", [r.get("s285k_cebm_pick", np.nan) for r in recs]),
                 ("mpnn_s285k_cebm_minE", [r.get("s285k_cebm_minE", np.nan) for r in recs]),
+                ("mpnn_s300k_mean8", [r.get("s300k_mean8", np.nan) for r in recs]),
+                ("mpnn_s300k_cebm_pick", [r.get("s300k_cebm_pick", np.nan) for r in recs]),
+                ("mpnn_s300k_cebm_minE", [r.get("s300k_cebm_minE", np.nan) for r in recs]),
                 ("mpnn_poolAll_mean", [r.get("poolAll_mean", np.nan) for r in recs]),
                 ("mpnn_poolAll_bestK", [r.get("poolAll_bestK", np.nan) for r in recs]),
                 ("mpnn_poolAll_cebm_pick", [r.get("poolAll_cebm_pick", np.nan) for r in recs]),
@@ -1319,6 +1377,14 @@ def main():
         "--ckpt_285k",
         default="/home/jupyter-chenxi/mpnn_chunk9_eval/ckpt/chk_best_contact_f1_epoch=00000706_step=000000285364-EMA.ckpt",
     )
+    ap.add_argument(
+        "--ckpt_296k",
+        default="/home/jupyter-chenxi/mpnn_chunk9_eval/ckpt/chk_best_contact_f1_epoch=00000732_step=000000296073-EMA.ckpt",
+    )
+    ap.add_argument(
+        "--ckpt_300k",
+        default="/home/jupyter-chenxi/mpnn_chunk9_eval/ckpt/chk_milestone_s300k-EMA.ckpt",
+    )
     ap.add_argument("--c2c_ckpt", default="/home/jupyter-chenxi/mpnn_chunk9_eval/ckpt/final_twin_s29000_ema_only.ckpt")
     ap.add_argument("--c2c_dataset", default="pdb_train_contact-confind_S25_max384_purge-test_cutoff-190828")
     ap.add_argument("--pack_path", default="/home/jupyter-chenxi/sse1d_data/orcd/compute/so3/002/chenxi/proteina_pack/tri_v2.pack")
@@ -1354,6 +1420,8 @@ def main():
         ("mpnn_s278k", args.ckpt_278k, True),
         ("mpnn_s280k", args.ckpt_280k, False),
         ("mpnn_s285k", args.ckpt_285k, True),
+        ("mpnn_s296k", args.ckpt_296k, False),
+        ("mpnn_s300k", args.ckpt_300k, True),
     ):
         if not os.path.exists(ck_p):
             continue
@@ -1385,7 +1453,21 @@ def main():
     has_278 = _has_dumps("mpnn_s278k", "t7", 4)
     has_280 = _has_dumps("mpnn_s280k", "t7", 4)
     has_285 = _has_dumps("mpnn_s285k", "t7", 4)
+    has_296 = _has_dumps("mpnn_s296k", "t7", 4)
+    has_300 = _has_dumps("mpnn_s300k", "t7", 4)
     pool_specs = []
+    if has_208 and has_230 and has_231 and has_246 and has_249 and has_278 and has_280 and has_285 and has_296 and has_300:
+        pool_specs.append((
+            "mpnn_pool104_peak13_cebm_t7",
+            ("mpnn_s160k", "mpnn_s189k", "mpnn_s208k", "mpnn_s219k", "mpnn_s230k", "mpnn_s231k", "mpnn_s246k", "mpnn_s249k", "mpnn_s278k", "mpnn_s280k", "mpnn_s285k", "mpnn_s296k", "mpnn_s300k"),
+        ))
+    if has_208 and has_230 and has_231 and has_246 and has_249 and has_278 and has_280 and has_285 and has_300:
+        pool_specs.append((
+            "mpnn_pool96_peak12_cebm_t7",
+            ("mpnn_s160k", "mpnn_s189k", "mpnn_s208k", "mpnn_s219k", "mpnn_s230k", "mpnn_s231k", "mpnn_s246k", "mpnn_s249k", "mpnn_s278k", "mpnn_s280k", "mpnn_s285k", "mpnn_s300k"),
+        ))
+    if has_246 and has_278 and has_285 and has_300:
+        pool_specs.append(("mpnn_pool32_246_278_285_300_cebm_t7", ("mpnn_s246k", "mpnn_s278k", "mpnn_s285k", "mpnn_s300k")))
     if has_208 and has_230 and has_231 and has_246 and has_249 and has_278 and has_280 and has_285:
         pool_specs.append((
             "mpnn_pool88_peak11_cebm_t7",
@@ -1422,6 +1504,10 @@ def main():
         pool_specs.append(("mpnn_pool16_246_249_cebm_t7", ("mpnn_s246k", "mpnn_s249k")))
     if has_208 and has_230 and has_231:
         pool_specs.append(("mpnn_pool48_all6_cebm_t7", ("mpnn_s160k", "mpnn_s189k", "mpnn_s208k", "mpnn_s219k", "mpnn_s230k", "mpnn_s231k")))
+    if has_300:
+        pool_specs.append(("mpnn_s300k_cebm_t7", ("mpnn_s300k",)))
+    if has_296:
+        pool_specs.append(("mpnn_s296k_cebm_t7", ("mpnn_s296k",)))
     if has_285:
         pool_specs.append(("mpnn_s285k_cebm_t7", ("mpnn_s285k",)))
     if has_280:
@@ -1473,6 +1559,8 @@ def main():
             ("mpnn_s278k", has_278),
             ("mpnn_s280k", has_280),
             ("mpnn_s285k", has_285),
+            ("mpnn_s296k", has_296),
+            ("mpnn_s300k", has_300),
         ):
             if ok:
                 stageB_tasks.append((f"{sp}_t7_c{k}", q_file, os.path.join(args.out_dir, "dumps", f"{sp}_t7_c{k}")))
@@ -1485,6 +1573,7 @@ def main():
                 ("mpnn_s246k", has_246),
                 ("mpnn_s278k", has_278),
                 ("mpnn_s285k", has_285),
+                ("mpnn_s300k", has_300),
             ):
                 if ok:
                     stageB_tasks.append((f"{sp}_{arm}_c{k}", q_file, os.path.join(args.out_dir, "dumps", f"{sp}_{arm}_c{k}")))
@@ -1527,6 +1616,7 @@ def main():
                 args.ckpt_246k,
                 args.ckpt_278k,
                 args.ckpt_285k,
+                args.ckpt_300k,
                 args.c2c_ckpt,
                 args.cebm_repo,
                 args.cebm_ckpt,
