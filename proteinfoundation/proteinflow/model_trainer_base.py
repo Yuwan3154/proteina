@@ -47,6 +47,7 @@ from proteinfoundation.datasets.cath_utils import (
 from proteinfoundation.datasets.epoch_batch_plan import EpochBatchPlanSampler
 from proteinfoundation.datasets.sse_topology import MASK_TOKEN as TOPOLOGY_MASK_TOKEN
 from proteinfoundation.datasets.topology_reference import MASK_REF_ID, TopologyReferenceTransform
+from proteinfoundation.nn.chunk_ss import N_SS_CLASSES, chunk_ss_loss
 from proteinfoundation.utils import logtrace
 from proteinfoundation.utils.dense_padding_data_loader import (
     FLOAT_PADDING_VALUE,
@@ -3053,6 +3054,8 @@ class ModelTrainerBase(L.LightningModule):
                 zero_touch = zero_touch + 0.0 * nn_out["align_none_logits"].sum()
         if w_mlm <= 0.0 and "mlm_logits" in nn_out:
             zero_touch = zero_touch + 0.0 * nn_out["mlm_logits"].sum()
+        if w_mlm <= 0.0 and "chunk_ss_logits" in nn_out:
+            zero_touch = zero_touch + 0.0 * nn_out["chunk_ss_logits"].sum()
         total = total + zero_touch
         if w_align <= 0.0 and w_mlm <= 0.0:
             return total
@@ -3147,7 +3150,7 @@ class ModelTrainerBase(L.LightningModule):
             self.log(f"{log_prefix}/align_frac_samples", has_q.float().mean(), **log_kw)
             total = total + w_align * align_loss
 
-        if w_mlm > 0.0:
+        if w_mlm > 0.0 and "chunk_ss_logits" not in nn_out:
             m_logits = nn_out.get("mlm_logits")
             m_tgt = batch.get("topology_he_tokens_target")
             if m_logits is None or m_tgt is None:
@@ -3209,6 +3212,28 @@ class ModelTrainerBase(L.LightningModule):
             self.log(f"{log_prefix}/mlm_correct", correct, **log_kw)
             self.log(f"{log_prefix}/mlm_n_masked", n_masked.float(), **log_kw)
             total = total + w_mlm * mlm_loss
+        if w_mlm > 0.0 and "chunk_ss_logits" in nn_out:
+            # mpnn_chunk9 reference: the masked 9-residue chunk tokens are decoded into per-residue loop/helix/strand;
+            # same DDP-safe logging as the SSE masked-token block above (unconditional logs, residue-weighted accuracy)
+            c_target = batch.get("topology_chunk_ss_target")
+            if c_target is None:
+                raise ValueError("mlm_loss_weight > 0 with nn.chunk_ss_head requires a dataset that emits topology_chunk_ss_target "
+                                 "(chunk_ss_target: True)")
+            ss_loss, n_res, correct, classes = chunk_ss_loss(nn_out["chunk_ss_logits"], c_target)
+            n_float = max(float(int(n_res)), 1.0)
+            counts = getattr(self, "_chunk_ss_class_counts", None)
+            if counts is None:
+                counts = torch.zeros(N_SS_CLASSES, device=mask.device, dtype=torch.float64)
+                self._chunk_ss_class_counts = counts
+            base_correct = (classes == int(counts.argmax())).float().sum()  # the always-most-common-class predictor, scored before the update
+            counts.index_add_(0, classes, torch.ones_like(classes, dtype=counts.dtype))
+            self.log(f"{log_prefix}/chunk_ss_loss", ss_loss.detach(), **log_kw)
+            ss_kw = {**log_kw, "batch_size": int(n_res)}
+            self.log(f"{log_prefix}/chunk_ss_acc", correct / n_float, **ss_kw)
+            self.log(f"{log_prefix}/chunk_ss_acc_marginal_baseline", base_correct / n_float, **ss_kw)
+            self.log(f"{log_prefix}/chunk_ss_correct", correct, **log_kw)
+            self.log(f"{log_prefix}/chunk_ss_n_residues", n_res.float(), **log_kw)
+            total = total + w_mlm * ss_loss
         return total
 
     def _log_single_step_contact_metrics(

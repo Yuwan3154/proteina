@@ -60,6 +60,7 @@ from proteinfoundation.nn.mpnn_topology_encoder import (
     MPNNChunk9TopologyModule,
     extract_backbone_atom4,
 )
+from proteinfoundation.nn.chunk_ss import N_SS_CLASSES
 from proteinfoundation.openfold_stub.model.primitives import LayerNorm, Linear, lecun_normal_init_
 from proteinfoundation.openfold_stub.model.triangular_multiplicative_update import (
     TriangleMultiplicationIncoming,
@@ -336,6 +337,9 @@ class ContactMapTriV2(nn.Module):
         # Task 3 (user 2026-10-28): SSE MLM loss is disabled in mpnn_chunk9 mode.
         if self.reference_mode == "sse" and dict(kwargs.get("mlm_head") or {}).get("enabled", False):
             self.mlm_head = Linear(self.dim, self.topology_vocab_size, init="final")
+        self.chunk_ss_head = None
+        if self.reference_mode == "mpnn_chunk9" and dict(kwargs.get("chunk_ss_head") or {}).get("enabled", False):
+            self.chunk_ss_head = Linear(self.dim, CHUNK_SIZE * N_SS_CLASSES, init="final")
         self.out = Linear(self.dim, 1, init="final")  # AF2/OpenFold DistogramHead: final init, bias, no LayerNorm
         self.configure_compile(kwargs)
 
@@ -523,6 +527,9 @@ class ContactMapTriV2(nn.Module):
         if self.mlm_head is not None:
             at = torch.arange(L, N, device=device)
             out["mlm_logits"] = self.mlm_head(z[:, at, at])
+        if self.chunk_ss_head is not None:
+            at_chunk = torch.arange(L, N, device=device)
+            out["chunk_ss_logits"] = self.chunk_ss_head(z[:, at_chunk, at_chunk]).view(B, N - L, CHUNK_SIZE, N_SS_CLASSES)
 
         q_pair = (q_valid[:, :, None] & q_valid[:, None, :])
         qmask = q_pair.to(dtype)

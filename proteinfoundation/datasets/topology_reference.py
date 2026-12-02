@@ -108,6 +108,11 @@ class TopologyReferenceTransform(T.BaseTransform):
         placeholder_span: span the dropped / masked reference's midpoints are spread over. "length" = the query's
             modelled length L (T8); "seqres" = the query's SEQRES span last - first + 1, from
             ``graph.residue_seqres_idx`` (T8b, user 2026-10-20; needs SeqresIndexTransform before this one).
+        chunk_ss_target: reference_mode='mpnn_chunk9' only. Emit ``topology_chunk_ss_target`` [T, chunk_size] for the masked-chunk
+            secondary-structure loss: on every chunk that token masking hid, 1 + the residue's stored DSSP class (1 loop, 2 helix,
+            3 strand); 0 = no loss. Without the flag the key is all zero.
+        use_template_seq: reference_mode='mpnn_chunk9' only. False hides the template sequence (every residue MASK) on every path,
+            validation included, so the chunk reference carries structure only, like the SSE-element reference.
     """
 
     def __init__(
@@ -144,6 +149,8 @@ class TopologyReferenceTransform(T.BaseTransform):
         chain_alias_path: Optional[str] = None,
         native_pack_path: Optional[str] = None,
         stats_override_path: Optional[str] = None,
+        chunk_ss_target: bool = False,
+        use_template_seq: bool = True,
     ):
         if reference_source not in ("cluster", "synthetic"):
             raise ValueError(f"reference_source must be 'cluster' or 'synthetic', got {reference_source!r}")
@@ -161,6 +168,10 @@ class TopologyReferenceTransform(T.BaseTransform):
         self.chain_alias_path = chain_alias_path
         self.native_pack_path = native_pack_path
         self.stats_override_path = stats_override_path
+        if chunk_ss_target and reference_mode != "mpnn_chunk9":
+            raise ValueError(f"chunk_ss_target needs reference_mode='mpnn_chunk9', got {reference_mode!r}")
+        self.chunk_ss_target = bool(chunk_ss_target)
+        self.use_template_seq = bool(use_template_seq)
         self._allow_element_type_mismatch = False
         self._alias_map = None
         self._pack_idx = None
@@ -563,6 +574,28 @@ class TopologyReferenceTransform(T.BaseTransform):
 
         return new_runs, new_contact, new_structural, old_to_new_elem, new_elem_of_res
 
+    def _template_res_ss(self, row: int) -> torch.Tensor:
+        """Per-residue SSE label of an index row, from its stored DSSP runs: 1 loop, 2 helix, 3 strand, 0 = no label (gap)."""
+        if str(self._index.get("dssp_def", "h_bond")) == "mpnn_chunk9":
+            raise ValueError("this index stores chunk runs, not DSSP runs: chunk_ss_target has no per-residue labels")
+        runs = self._runs_for(row)
+        types = torch.tensor([t for t, _ in runs], dtype=torch.long)
+        lengths = torch.tensor([n for _, n in runs], dtype=torch.long)
+        return torch.repeat_interleave(types, lengths) + 1  # DSSP_GAP is -1, so a gap residue lands on 0
+
+    def _chunk_ss_rows(self, res_ss: Optional[torch.Tensor], masked: torch.Tensor, runs) -> torch.Tensor:
+        """[n_chunks, chunk_size] targets of the masked chunks (res_ss labels), 0 = no loss: unmasked chunk, residue past the
+        chain end, or no labels requested."""
+        n_chunks = int(masked.numel())
+        rows = torch.zeros(n_chunks * self.chunk_size, dtype=torch.long)
+        if res_ss is not None and n_chunks:
+            if int(res_ss.numel()) != sum(n for _, n in runs):
+                raise ValueError(f"{int(res_ss.numel())} residue labels for chunk runs covering {sum(n for _, n in runs)} residues")
+            n = min(int(res_ss.numel()), rows.numel())
+            rows[:n] = res_ss[:n]
+        rows = rows.view(n_chunks, self.chunk_size)
+        return torch.where(masked[:, None], rows, torch.zeros_like(rows))
+
     def _resolve_row_reference_inputs(self, t_row: int):
         """Return ``(runs, he_contact, structural, old_to_new_elem, new_elem_of_res)`` for ``t_row``,
         applying ``self.dssp_def`` when it differs from the index's stored DSSP definition."""
@@ -633,6 +666,7 @@ class TopologyReferenceTransform(T.BaseTransform):
         structural: torch.Tensor,
         length: int,
         augment: bool = False,
+        res_ss: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """The topology_* tensors the model consumes, from raw run/contact/structural inputs.
 
@@ -705,6 +739,7 @@ class TopologyReferenceTransform(T.BaseTransform):
         # In mpnn_chunk9 mode (user 2026-10-28, answer 3d), random chunk token masking is kept
         # without MLM loss (he_target stays all 0).
         he_target = torch.zeros_like(he_tokens)
+        masked = torch.zeros(he_tokens.shape, dtype=torch.bool)
         if augment and self.token_mask_prob > 0.0 and he_tokens.numel():
             masked = torch.rand(he_tokens.shape, generator=self._generator) < self.token_mask_prob
             if self.reference_mode == "sse" and self.alphabet.single_token_types:
@@ -735,6 +770,9 @@ class TopologyReferenceTransform(T.BaseTransform):
         }
         if self.elem_features:
             out["topology_he_elem_feat"] = elem_feat if elem_feat.numel() else torch.zeros(1, 1)
+        if self.reference_mode == "mpnn_chunk9":
+            rows = self._chunk_ss_rows(res_ss, masked, runs)
+            out["topology_chunk_ss_target"] = rows if rows.numel() else torch.zeros(1, self.chunk_size, dtype=torch.long)
         return out
 
     def _build_reference(self, t_row: int, length: int, augment: bool) -> Dict[str, torch.Tensor]:
@@ -742,10 +780,13 @@ class TopologyReferenceTransform(T.BaseTransform):
         runs, he_contact, structural, old_to_new, new_elem_of_res = self._resolve_row_reference_inputs(t_row)
         self._last_old_to_new_elem = old_to_new
         self._last_new_elem_of_res = new_elem_of_res
-        out = self.assemble_reference(runs, he_contact, structural, length, augment)
+        res_ss = self._template_res_ss(t_row) if self.chunk_ss_target else None
+        out = self.assemble_reference(runs, he_contact, structural, length, augment, res_ss=res_ss)
         if self.reference_mode == "mpnn_chunk9":
             target_T = int(out["topology_he_tokens"].numel())
             out.update(self._template_res_tensors_for(t_row, target_T=target_T, augment=augment))
+            if not self.use_template_seq:  # the SSE-token reference carries no sequence: hide it on every path, validation included
+                out["template_aatype"] = torch.full_like(out["template_aatype"], TEMPLATE_SEQ_MASK_TOKEN)
         return out
 
     def self_reference(self, stem: str, length: int) -> Optional[Dict[str, torch.Tensor]]:
@@ -974,6 +1015,7 @@ class TopologyReferenceTransform(T.BaseTransform):
         # nothing, so no MLM loss is taken on a reference the model was never shown.
         graph.topology_he_tokens_target = torch.zeros(n_el, dtype=torch.long)
         if self.reference_mode == "mpnn_chunk9":
+            graph.topology_chunk_ss_target = torch.zeros(n_el, self.chunk_size, dtype=torch.long)
             n_res_empty = max(1, n_el * self.chunk_size)
             graph.template_backbone_coords = torch.zeros((n_res_empty, 4, 3), dtype=torch.float32)
             graph.template_backbone_mask = torch.zeros((n_res_empty,), dtype=torch.float32)

@@ -1,0 +1,58 @@
+# CHUNK-TOKEN ABLATION of cat_pair_confind_t8.yaml (user 2026-12-01): identical except the lines marked NEW vs the plain run / h_bond / max_topology_he_len.
+# CAT-topology regime dataset (T2 CATH v4.4 + TED units + synthetic templates; RAW 279-317, 442, 450-459 of the T2 tracking
+# files). Twin of pdb_train_contact-confind-synthtopo_S25_max512_t8.yaml: every reference / augmentation value below is copied
+# from that T8 config (same model, same reference format); only what differs for the CAT regime is new, and says so.
+# ??? = not grounded yet (see the loader hand-off list).
+datamodule:
+  _target_: "proteinfoundation.datasets.cat_pair_data.CATPairLightningDataModule"  # NEW: members (entry, CAT, domain), one per CAT per epoch
+  prime_store: True                            # read the store arrays once at setup (page cache); first-touch random reads cost ~50-100 ms per item
+  cath_draw_prob: 0.3                         # user 2026-10-27: CATH 30 % / TED 70 % (ESMFold2 ratio), per CAT; one source -> that source
+  store_dir: ${oc.env:CAT_STORE_DIR}          # NEW: unit store written by t2cat_pack_units.py + utils/precompute_cat_pair_index.py
+  batch_padding: True
+  epoch_batch_plan: True                       # T8 (user 2026-10-10 "(A)"); the CAT is the cluster of the plan
+  epoch_batch_plan_len_edges: [64, 128, 192, 256, 320, 384, 448, 512]   # T8: the torch.compile L buckets
+  cluster_sampler_seed: 0                      # ??? the seed of the epoch draws (T8 inherits the base default 0)
+  cath_code_dir: ${oc.env:DATA_PATH}/cath_shared/
+  multilabel_mode: "sample"
+  transforms:
+    - _target_: "proteinfoundation.datasets.transforms.GlobalRotationTransform"
+    - _target_: "proteinfoundation.datasets.transforms.ChainBreakPerResidueTransform"
+    # no CATHLabelTransform: the dataset sets graph.cath_code = [CAT] of the member it draws
+    - _target_: "proteinfoundation.datasets.transforms.CATHToIndicesTransform"
+      cath_code_dir: ${oc.env:DATA_PATH}/cath_shared/
+    - _target_: "proteinfoundation.datasets.transforms.DSSPTargetTransform"
+      dssp_def: h_bond                           # the plain run's query DSSP target (the class default differs on this branch)
+    - _target_: "proteinfoundation.datasets.transforms.ContactMapTransform"
+      contact_method: confind                    # reads the dataset's contact_map_confind (whole-chain Frame2ConFind, cut to the domain)
+      confind_rotamer_lib: ${oc.env:DATA_PATH}/rotlibs
+      confind_contact_threshold: 0.01
+    - _target_: "proteinfoundation.datasets.transforms.SequenceDropoutTransform"
+      prob: 0.25
+    - _target_: "proteinfoundation.datasets.cat_pair_data.CATPairReferenceTransform"
+      index_path: ${oc.env:CAT_STORE_DIR}/cat_pair_index.pt   # NEW: per-member index (utils/precompute_cat_pair_index merge)
+      usalign: ${oc.env:USALIGN_BIN}             # NEW: the reference binary, run per pair in the (persistent) workers
+      index_mmap: False                          # read the index into RAM in the datamodule setup, shared with the forked workers (mmap cost ~60 ms per item on the shared file system)
+      exclude_own_synthetic: False               # ??? NEW: a synthetic template edited from the query's own unit is a different entry; the T8 regime used exactly that
+      store_dir: ${oc.env:CAT_STORE_DIR}          # chunk features + template coordinates are built from the UnitStore
+      reference_mode: mpnn_chunk9                # NEW vs the plain run: 9-residue chunk tokens instead of the SSE-element sequence
+      chunk_size: 9
+      chunk_ss_target: True                      # NEW: per-residue loop/helix/strand targets (the index's stored DSSP runs = the plain run's SSE definition) of the masked chunks
+      use_template_seq: False                    # the plain reference carries no sequence: the template sequence stays hidden, validation included
+      dssp_def: h_bond                           # the stored runs are used as they are
+      sse_types: [0, 1, 2]
+      single_token_types: [0]
+      element_types: [0, 1, 2]
+      elem_features: True
+      max_topology_len: 128
+      max_topology_he_len: 64                    # = the nn config: ceil(512 / 9) = 57 chunks
+      sigma_frac: 0.15
+      mutate_prob: 0.3
+      type_mutate_prob: 0.1
+      token_mask_prob: 0.1
+      drop_prob: 0.25
+      drop_ref_len_range: [14, 80]
+      min_len: 1
+  batch_size: 1
+  num_workers: 8
+  pin_memory: True
+  prefetch_factor: 2

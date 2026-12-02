@@ -316,6 +316,8 @@ class ContactMapTriSiT(nn.Module):
             res["align_none_logits"] = res["align_none_logits"][:, :L]
         if "mlm_logits" in res:
             res["mlm_logits"] = res["mlm_logits"][:, :T]
+        if "chunk_ss_logits" in res:
+            res["chunk_ss_logits"] = res["chunk_ss_logits"][:, :T]
         return res
 
     def _forward_impl_sc(self, batch: Dict) -> Dict:

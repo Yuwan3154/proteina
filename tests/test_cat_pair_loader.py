@@ -1,16 +1,27 @@
 """CAT-regime loader tests. The logic tests run anywhere; the integration test needs the SuperCloud toy inputs
 (T2CAT_TOY_DIR: units.tsv + a natives tree + fill inputs; T2CAT_USALIGN: the USalign binary; pydssp) and skips otherwise."""
+import inspect
 import json
 import os
+import stat
+import sys
 from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 from proteinfoundation.datasets import cat_unit_store as cus
+from proteinfoundation.datasets.cat_pair_data import CATPairLightningDataModule, CATPairReferenceTransform, CATUnitDataset
+from proteinfoundation.datasets.sse_topology import N_PAIR_FEATURES, PAIR_FEATURE_NAMES, STRUCTURAL_PAIR_FEATURES
+from proteinfoundation.datasets.transforms import ChainBreakPerResidueTransform, ContactMapTransform, DSSPTargetTransform
+from proteinfoundation.nn.chunk_ss import chunk_ss_loss
+from proteinfoundation.nn.contact_map_tri_v2 import ContactMapTriV2
+from proteinfoundation.nn.mpnn_topology_encoder import TEMPLATE_SEQ_MASK_TOKEN
 from proteinfoundation.utils.cluster_utils import CATUniformSampler
+from proteinfoundation.utils.precompute_cat_pair_index import entry_rows, merge_rows
 
 
 def test_seg_roundtrip():
@@ -550,3 +561,201 @@ def test_cat_pair_mpnn_chunk9_end_to_end(tmp_path):
     trainable_no_grad = [n for n, p in net.mpnn_topo.named_parameters() if p.requires_grad and p.grad is None]
     assert not trainable_no_grad, f"MPNNChunk9TopologyModule trainable params missing grad: {trainable_no_grad}"
 
+
+
+def _chunk9_toy(tmp_path):
+    """The synthetic UnitStore (2 CATs, 4 entries, one discontinuous domain), its SSE index and a USalign stub."""
+
+    store_dir = tmp_path / "store"
+    rng = np.random.default_rng(7)
+    entries, ents = [], []
+    lengths = [22, 30, 19, 25]
+    for k, n in enumerate(lengths):
+        t_idx = np.arange(n, dtype=np.float32)
+        ca = np.stack([1.5 * t_idx, 2.3 * np.cos(t_idx * 1.7), 2.3 * np.sin(t_idx * 1.7)], axis=-1)
+        coords = np.zeros((n, 37, 3), dtype=np.float32)
+        coords[:, 0] = ca + np.array([-0.5, 0.4, 0.0], dtype=np.float32)
+        coords[:, 1] = ca
+        coords[:, 2] = ca + np.array([0.6, 0.3, 0.0], dtype=np.float32)
+        coords[:, 4] = ca + np.array([0.8, 1.4, 0.2], dtype=np.float32)
+        mask = np.zeros((n, 37), dtype=bool)
+        mask[:, [0, 1, 2, 4]] = True
+        entries.append(dict(aatype=rng.integers(0, 20, n), resnum=np.arange(n) + 100, mask=mask, coords=coords))
+        ents.append(dict(entry_id=f"u{k}", kind="cath" if k % 2 == 0 else "ted", src_unit=f"u{k}", n_res=n, shard=0, row=k))
+    cus.write_shard(str(store_dir / "shards" / "s0000"), entries)
+    pd.DataFrame(ents).to_csv(store_dir / "entries.tsv", sep="\t", index=False)
+    pd.DataFrame(dict(
+        member_id=["u0@1.10.8", "u1@1.10.8", "u2@2.40.10", "u3@2.40.10"],
+        entry_id=["u0", "u1", "u2", "u3"],
+        cat=["1.10.8", "1.10.8", "2.40.10", "2.40.10"],
+        split=["train"] * 4,
+        role=["query"] * 4,
+        seg=["0-22", "0-12;16-30", "0-19", "0-25"],
+    )).to_csv(store_dir / "members.tsv", sep="\t", index=False)
+    store = cus.UnitStore(str(store_dir))
+    by_entry = {e: g for e, g in store.members.groupby("entry_id")}
+
+    fake_usalign = tmp_path / "fake_usalign"
+    fake_usalign.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "args = [a for a in sys.argv[1:] if not a.startswith('-') and a != '0']\n"
+        "def n_ca(p):\n"
+        "    return sum(1 for ln in open(p) if ln.startswith('ATOM') and ln[12:16].strip() == 'CA')\n"
+        "nq, nr = n_ca(args[0]), n_ca(args[1])\n"
+        "m = min(nq, nr)\n"
+        "print(f'TM-score= 0.75000 (normalized by length of Structure_1: L={nq}, d0=5.00)')\n"
+        'print(\'(":" denotes residue pairs of d < 5.0 Angstrom, "." denotes other aligned residues)\')\n'
+        "print('G' * m + 'G' * (nq - m) + '-' * max(0, nr - m))\n"
+        "print(':' * m + ' ' * abs(nq - nr))\n"
+        "print('G' * m + '-' * max(0, nq - m) + 'G' * (nr - m))\n"
+    )
+    fake_usalign.chmod(fake_usalign.stat().st_mode | stat.S_IEXEC)
+
+    meta = dict(
+        pair_feature_mean=[0.0] * N_PAIR_FEATURES, pair_feature_std=[1.0] * N_PAIR_FEATURES,
+        elem_feature_mean=8.0, elem_feature_std=2.0, element_types=[0, 1, 2], loop_axis="end_to_end", min_len=1,
+        dssp_def="tmalign_smooth", contact_def="confind",
+        pair_feature_names=list(PAIR_FEATURE_NAMES), structural_feature_names=list(STRUCTURAL_PAIR_FEATURES),
+    )
+    rows, cbits, skips = {}, {}, []
+    for k, eid in enumerate(store.entries.entry_id):
+        n = lengths[k]
+        cm = torch.from_numpy((np.abs(np.arange(n)[:, None] - np.arange(n)[None, :]) <= 5).astype(np.float32))
+        cm.fill_diagonal_(0.0)
+        got, sk = entry_rows(store, eid, by_entry[eid], cm, tuple(meta["element_types"]), meta["loop_axis"], 1, dssp_def="tmalign_smooth")
+        rows.update({r["member_id"]: r for r in got})
+        cbits[eid] = np.packbits((cm.numpy() > 0.5).reshape(-1))
+        skips += sk
+    merge_rows(store, rows, cbits, skips, meta, str(tmp_path / "sse_cat.pt"))
+    return store_dir, tmp_path / "sse_cat.pt", fake_usalign
+
+
+def _chunk9_transform(store_dir, index, usalign, **kw):
+
+    args = dict(
+        usalign=str(usalign), store_dir=str(store_dir), reference_mode="mpnn_chunk9", chunk_size=9, dssp_def="h_bond",
+        chunk_ss_target=True, use_template_seq=False, sse_types=[1, 2], element_types=[1], elem_features=True,
+        token_mask_prob=1.0, drop_prob=0.0, seed=1,
+    )
+    args.update(kw)
+    return CATPairReferenceTransform(str(index), **args)
+
+
+def test_chunk_ss_target_labels_and_template_sequence_switch(tmp_path):
+
+    store_dir, index, usalign = _chunk9_toy(tmp_path)
+    tr = _chunk9_transform(store_dir, index, usalign)
+    ds = CATUnitDataset(str(store_dir), "train", transform=tr)
+    g = ds[0]  # u0@1.10.8 -> template u1@1.10.8, a 26-residue discontinuous domain = 3 chunks
+    assert g.topology_ref_id == "u1@1.10.8"
+    t_row = int(tr._id_to_row["u1@1.10.8"])
+    runs = tr._runs_for(t_row)
+    expected = torch.repeat_interleave(torch.tensor([t for t, _ in runs]), torch.tensor([n for _, n in runs])) + 1
+    assert int(expected.numel()) == 26
+    target = g.topology_chunk_ss_target
+    assert target.shape == (3, 9) and target.dtype == torch.long
+    flat = target.reshape(-1)
+    assert torch.equal(flat[:26], expected)  # every chunk is masked (token_mask_prob = 1): the labels are the stored DSSP classes
+    assert int(flat[26]) == 0  # the residues past the chain end carry no loss
+    assert set(flat.tolist()) <= {0, 1, 2, 3} and int((flat > 0).sum()) == 26
+
+    # nothing masked -> no loss residue anywhere
+    tr0 = _chunk9_transform(store_dir, index, usalign, token_mask_prob=0.0)
+    g0 = CATUnitDataset(str(store_dir), "train", transform=tr0)[0]
+    assert g0.topology_chunk_ss_target.shape == (3, 9) and int(g0.topology_chunk_ss_target.abs().sum()) == 0
+
+    # use_template_seq=False hides the sequence on the training path and on the validation (non-augmented) path
+    assert bool((g.template_aatype == TEMPLATE_SEQ_MASK_TOKEN).all())
+    feats, ref_id = tr.nonself_reference("u0@1.10.8", 22, seed=0)
+    assert ref_id == "u1@1.10.8" and bool((feats["template_aatype"] == TEMPLATE_SEQ_MASK_TOKEN).all())
+    assert int(feats["topology_chunk_ss_target"].abs().sum()) == 0  # no masking without augmentation
+
+    # the sequence stays visible when asked for (the other session's setting)
+    tr_seq = _chunk9_transform(store_dir, index, usalign, use_template_seq=True, template_seq_mask_prob=0.0)
+    f_seq, _ = tr_seq.nonself_reference("u0@1.10.8", 22, seed=0)
+    assert not bool((f_seq["template_aatype"] == TEMPLATE_SEQ_MASK_TOKEN).any())
+
+    # a dropped (fully masked) reference keeps the key, all zero: no loss on a reference the model never saw
+    tr_drop = _chunk9_transform(store_dir, index, usalign, drop_prob=1.0)
+    gd = CATUnitDataset(str(store_dir), "train", transform=tr_drop)[0]
+    assert gd.topology_chunk_ss_target.shape == (3, 9) and int(gd.topology_chunk_ss_target.abs().sum()) == 0
+
+    with pytest.raises(ValueError, match="mpnn_chunk9"):
+        _chunk9_transform(store_dir, index, usalign, reference_mode="sse", sse_types=[0, 1, 2], element_types=[0, 1, 2])
+
+
+def test_chunk_ss_loss_function():
+
+    target = torch.tensor([[[2, 2, 3, 1, 0, 0, 0, 0, 0], [0] * 9, [-1] * 9]])  # [1, 3, 9]: one masked chunk, one unmasked, one collation pad
+    logits = torch.zeros(1, 3, 9, 3)
+    for r, c in enumerate([1, 1, 2, 0]):
+        logits[0, 0, r, c] = 20.0  # the labels (2, 2, 3, 1) are classes (1, 1, 2, 0)
+    loss, n_res, correct, classes = chunk_ss_loss(logits, target)
+    assert int(n_res) == 4 and int(correct) == 4 and classes.tolist() == [1, 1, 2, 0] and float(loss) < 1e-6
+    bad = torch.zeros(1, 3, 9, 3, requires_grad=True)
+    loss, n_res, correct, _ = chunk_ss_loss(bad, target)
+    assert abs(float(loss) - float(np.log(3.0))) < 1e-5
+    loss.backward()
+    assert bad.grad is not None and float(bad.grad[0, 1:].abs().sum()) == 0.0  # only the loss residues get a gradient
+
+    empty = torch.zeros(1, 3, 9, 3, requires_grad=True)
+    loss, n_res, correct, _ = chunk_ss_loss(empty, torch.zeros(1, 3, 9, dtype=torch.long))
+    assert int(n_res) == 0 and float(loss) == 0.0
+    loss.backward()  # the head stays in the graph when a step masks nothing
+    assert empty.grad is not None
+
+
+def test_chunk_ss_head_forward_backward_and_configs(tmp_path):
+
+    store_dir, index, usalign = _chunk9_toy(tmp_path)
+    chain = [
+        ChainBreakPerResidueTransform(),
+        DSSPTargetTransform(dssp_def="tmalign_smooth", overwrite=True),
+        ContactMapTransform(contact_method="confind", confind_contact_threshold=0.01),
+        _chunk9_transform(store_dir, index, usalign, token_mask_prob=0.5, drop_prob=0.0),
+    ]
+    dm = CATPairLightningDataModule(str(store_dir), cath_draw_prob=0.5, transforms=chain, batch_size=2, num_workers=2,
+                                    epoch_batch_plan=False, cluster_sampler_seed=0)
+    dm.setup("fit")
+    batch = next(iter(dm.train_dataloader()))
+    assert "topology_chunk_ss_target" in batch and batch["topology_chunk_ss_target"].dtype == torch.long
+    B, Lp = batch["residue_type"].shape
+    T = batch["topology_he_tokens"].shape[1]
+    assert batch["topology_chunk_ss_target"].shape == (B, T, 9)
+    net = ContactMapTriV2(
+        pair_dim=64, tri_hidden=64, n_blocks_ref=1, n_blocks_query=1, transition_hidden=128, dim_cond=64, max_topology_he_len=32,
+        max_rel_pos=32, topology_vocab_size=45, n_elem_features=1, pair_ref_features="both", query_pos="index",
+        reference_mode="mpnn_chunk9", align_head={"enabled": True}, mlm_head={"enabled": False},
+        chunk_ss_head={"enabled": True}, compile={"enabled": False},
+    )
+    assert net.mlm_head is None and net.chunk_ss_head is not None
+    with torch.no_grad():
+        torch.nn.init.normal_(net.out.weight, std=0.02)
+        torch.nn.init.normal_(net.chunk_ss_head.weight, std=0.05)
+    nn_in = dict(batch)
+    nn_in["mask"] = batch["mask_dict"]["coords"][..., 0, 0].bool()
+    nn_in["contact_map_t"] = torch.rand(B, Lp, Lp)
+    nn_in["t"] = torch.rand(B)
+    out = net(nn_in)
+    assert out["chunk_ss_logits"].shape == (B, T, 9, 3)
+    loss, n_res, correct, classes = chunk_ss_loss(out["chunk_ss_logits"], batch["topology_chunk_ss_target"])
+    assert int(n_res) == int((batch["topology_chunk_ss_target"] > 0).sum()) and torch.isfinite(loss)
+    (loss + out["contact_map_logits"].mean()).backward()
+    assert net.chunk_ss_head.weight.grad is not None
+
+    # the chunk-ablation configs parse and every transform argument they set exists on the transform
+
+    root = os.path.join(os.path.dirname(__file__), "..", "configs")
+    ds_cfg = OmegaConf.load(os.path.join(root, "datasets_config", "pdb", "cat_pair_confind_chunk9_ss.yaml"))
+    ref = [t for t in ds_cfg.datamodule.transforms if t._target_.endswith("CATPairReferenceTransform")][0]
+    accepted = set(inspect.signature(CATPairReferenceTransform.__init__).parameters) | set(
+        inspect.signature(CATPairReferenceTransform.__mro__[1].__init__).parameters
+    )
+    assert set(ref) - {"_target_"} <= accepted, sorted(set(ref) - {"_target_"} - accepted)
+    assert ref.reference_mode == "mpnn_chunk9" and ref.chunk_ss_target and not ref.use_template_seq
+    nn_cfg = OmegaConf.load(os.path.join(root, "experiment_config", "model", "nn", "contact_map_tri_v2_t8_chunk9.yaml"))
+    assert nn_cfg.reference_mode == "mpnn_chunk9" and nn_cfg.chunk_ss_head.enabled and not nn_cfg.mlm_head.enabled
+    assert nn_cfg.max_topology_he_len == ref.max_topology_he_len == 64
+    exp_cfg = OmegaConf.load(os.path.join(root, "experiment_config", "training_contact_tri_cat_confind_chunk9_ss.yaml"))
+    assert exp_cfg.dataset == "cat_pair_confind_chunk9_ss"
