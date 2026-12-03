@@ -1,5 +1,6 @@
-# CHUNK-TOKEN ABLATION of training_contact_tri_cat_confind_v1.yaml (user 2026-12-01): ONLY the reference representation (9-residue ProteinMPNN chunk
-# tokens) and its masked-chunk loss (per-residue loop/helix/strand, weight = loss.mlm_loss_weight) differ; every other value is the plain run's.
+# CHUNK-TOKEN run (user 2026-12-01/03) of training_contact_tri_cat_confind_v1.yaml: 9-residue ProteinMPNN chunk tokens + masked-chunk loss
+# (per-residue loop/helix/strand, weight = loss.mlm_loss_weight); user 2026-12-03: template sequence input (25 % masked) and tmalign_smooth labels
+# as tri_v2_confind_mpnn_chunk9_seqmask25_tmsmooth, warm-started from its s301k EMA (+pretrain_ckpt_path at submit). Every other value = plain run.
 # T2 CAT-topology regime (user 2026-10-29 'Go with your default'): the production tri_t8 model/loss/optimiser config UNCHANGED (from scratch, same lr,
 # effective batch 32, losses, augmentations), only the dataset swapped to the CAT store (cat_pair_confind_t8: 30 % CATH / 70 % TED draw per CAT,
 # fixed validation set, online USalign). Everything below is the T8 file verbatim except run_name_ and dataset.
@@ -7,7 +8,7 @@
 # width 128, align/MLM heads at the end of stage A, SwiGLU 512) on the max512 T8 dataset (frozen inherited split, the
 # user's new templates, loops as elements, 96 elements). Same lr / effective batch / augmentations / loss weights as the
 # ConFind tri fine-tune (Q10). Clone of training_contact_tri_full384_confindsynth_ft_v1 minus the warm start.
-run_name_: tri_cat_confind_chunk9_ss
+run_name_: tri_v3_confind_mpnn_chunk9_seqmask25_tmsmooth
 
 hardware:
   ncpus_per_task_train_: 4    # dataloader workers PER RANK (4 ranks -> 16 workers on 16 CPUs)

@@ -1,4 +1,4 @@
-# CHUNK-TOKEN ABLATION of cat_pair_confind_t8.yaml (user 2026-12-01): identical except the lines marked NEW vs the plain run / h_bond / max_topology_he_len.
+# CHUNK-TOKEN run of cat_pair_confind_t8.yaml (user 2026-12-01/03): identical except the lines marked NEW / user 2026-12-03 / max_topology_he_len.
 # CAT-topology regime dataset (T2 CATH v4.4 + TED units + synthetic templates; RAW 279-317, 442, 450-459 of the T2 tracking
 # files). Twin of pdb_train_contact-confind-synthtopo_S25_max512_t8.yaml: every reference / augmentation value below is copied
 # from that T8 config (same model, same reference format); only what differs for the CAT regime is new, and says so.
@@ -21,7 +21,7 @@ datamodule:
     - _target_: "proteinfoundation.datasets.transforms.CATHToIndicesTransform"
       cath_code_dir: ${oc.env:DATA_PATH}/cath_shared/
     - _target_: "proteinfoundation.datasets.transforms.DSSPTargetTransform"
-      dssp_def: h_bond                           # the plain run's query DSSP target (the class default differs on this branch)
+      dssp_def: tmalign_smooth                   # user 2026-12-03: tmalign_smooth labels (as the mpnn_chunk9 run it warm-starts from)
     - _target_: "proteinfoundation.datasets.transforms.ContactMapTransform"
       contact_method: confind                    # reads the dataset's contact_map_confind (whole-chain Frame2ConFind, cut to the domain)
       confind_rotamer_lib: ${oc.env:DATA_PATH}/rotlibs
@@ -36,9 +36,10 @@ datamodule:
       store_dir: ${oc.env:CAT_STORE_DIR}          # chunk features + template coordinates are built from the UnitStore
       reference_mode: mpnn_chunk9                # NEW vs the plain run: 9-residue chunk tokens instead of the SSE-element sequence
       chunk_size: 9
-      chunk_ss_target: True                      # NEW: per-residue loop/helix/strand targets (the index's stored DSSP runs = the plain run's SSE definition) of the masked chunks
-      use_template_seq: False                    # the plain reference carries no sequence: the template sequence stays hidden, validation included
-      dssp_def: h_bond                           # the stored runs are used as they are
+      chunk_ss_target: True                      # NEW: per-residue loop/helix/strand targets of the masked chunks, labels = dssp_def below
+      use_template_seq: True                     # user 2026-12-03: template sequence input, as the mpnn_chunk9 run it warm-starts from
+      template_seq_mask_prob: 0.25               # 25 % i.i.d. per-residue sequence masking in training (user 2026-11-07, kept 2026-12-03)
+      dssp_def: tmalign_smooth                   # user 2026-12-03; chunk targets recomputed from the unit's whole-entry CA, cut to the domain (store convention)
       sse_types: [0, 1, 2]
       single_token_types: [0]
       element_types: [0, 1, 2]

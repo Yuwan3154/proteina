@@ -40,6 +40,7 @@ from proteinfoundation.nn.mpnn_topology_encoder import (
     chunk9_runs,
 )
 from proteinfoundation.utils.cluster_utils import CATUniformSampler
+from proteinfoundation.utils.dssp_utils import compute_tmalign_dssp
 from proteinfoundation.utils.precompute_synthetic_topology_index import usalign_pairs
 
 AA = "ARNDCQEGHILKMFPSTWYV"  # openfold restype order (the unit store's aatype)
@@ -128,6 +129,24 @@ class CATPairReferenceTransform(TopologyReferenceTransform):
                 str(m): (str(e), str(s))
                 for m, e, s in zip(st.members.member_id, st.members.entry_id, st.members.seg)
             }
+
+    def _template_res_ss(self, row: int) -> torch.Tensor:
+        """Per-residue SSE label of a member (1 loop, 2 helix, 3 strand, 0 = no label), always the store's convention of DSSP on
+        the whole chain, cut to the domain: h_bond = the index's stored runs; tmalign / tmalign_smooth = recomputed from the unit's
+        whole-entry CA (whatever the index stores; the index builder runs those on the domain crop)."""
+        if self.dssp_def == "h_bond":
+            idx_def = str(self._index.get("dssp_def", "h_bond"))
+            if idx_def != "h_bond":
+                raise ValueError(f"chunk_ss_target labels: h_bond cannot be derived from an index stored as {idx_def!r}")
+            return super()._template_res_ss(row)
+        if self._unit_store is None or self._member_meta is None:
+            raise ValueError(f"chunk_ss_target labels: dssp_def {self.dssp_def!r} needs the unit store")
+        entry_id, seg = self._member_meta[str(self._index["ids"][row])]
+        e = self._unit_store.entry(entry_id)
+        ca = torch.from_numpy(np.array(e["coords"][:, CA_IDX])).float()
+        present = torch.from_numpy(np.array(e["mask"][:, CA_IDX])).bool()
+        ss = compute_tmalign_dssp(ca[None], present[None], smooth=(self.dssp_def == "tmalign_smooth"))[0]
+        return ss[torch.from_numpy(seg_positions(seg)).long()] + 1  # invalid (-1) lands on 0 = no label
 
     def _template_res_tensors_for(
         self, t_row: int, target_T: int, augment: bool

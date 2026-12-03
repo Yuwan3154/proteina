@@ -21,6 +21,7 @@ from proteinfoundation.nn.chunk_ss import chunk_ss_loss
 from proteinfoundation.nn.contact_map_tri_v2 import ContactMapTriV2
 from proteinfoundation.nn.mpnn_topology_encoder import TEMPLATE_SEQ_MASK_TOKEN
 from proteinfoundation.utils.cluster_utils import CATUniformSampler
+from proteinfoundation.utils.dssp_utils import compute_tmalign_dssp
 from proteinfoundation.utils.precompute_cat_pair_index import entry_rows, merge_rows
 
 
@@ -634,7 +635,7 @@ def _chunk9_toy(tmp_path):
 def _chunk9_transform(store_dir, index, usalign, **kw):
 
     args = dict(
-        usalign=str(usalign), store_dir=str(store_dir), reference_mode="mpnn_chunk9", chunk_size=9, dssp_def="h_bond",
+        usalign=str(usalign), store_dir=str(store_dir), reference_mode="mpnn_chunk9", chunk_size=9, dssp_def="tmalign_smooth",
         chunk_ss_target=True, use_template_seq=False, sse_types=[1, 2], element_types=[1], elem_features=True,
         token_mask_prob=1.0, drop_prob=0.0, seed=1,
     )
@@ -650,13 +651,24 @@ def test_chunk_ss_target_labels_and_template_sequence_switch(tmp_path):
     g = ds[0]  # u0@1.10.8 -> template u1@1.10.8, a 26-residue discontinuous domain = 3 chunks
     assert g.topology_ref_id == "u1@1.10.8"
     t_row = int(tr._id_to_row["u1@1.10.8"])
-    runs = tr._runs_for(t_row)
-    expected = torch.repeat_interleave(torch.tensor([t for t, _ in runs]), torch.tensor([n for _, n in runs])) + 1
+    entry_id, seg = tr._member_meta["u1@1.10.8"]
+    e = tr._unit_store.entry(entry_id)
+    pos = torch.from_numpy(cus.seg_positions(seg)).long()
+    ca = torch.from_numpy(np.array(e["coords"][:, 1])).float()[None]
+    present = torch.from_numpy(np.array(e["mask"][:, 1])).bool()[None]
+    expected = compute_tmalign_dssp(ca, present, smooth=True)[0][pos] + 1  # whole entry, then cut to the domain
     assert int(expected.numel()) == 26
+    runs = tr._runs_for(t_row)
+    stored = torch.repeat_interleave(torch.tensor([t for t, _ in runs]), torch.tensor([n for _, n in runs])) + 1
+    assert not torch.equal(stored, expected)  # the toy index's tmalign_smooth runs are domain-crop: the convention is visible here
     target = g.topology_chunk_ss_target
     assert target.shape == (3, 9) and target.dtype == torch.long
     flat = target.reshape(-1)
-    assert torch.equal(flat[:26], expected)  # every chunk is masked (token_mask_prob = 1): the labels are the stored DSSP classes
+    assert torch.equal(flat[:26], expected)  # every chunk is masked (token_mask_prob = 1)
+    tr_raw = _chunk9_transform(store_dir, index, usalign, dssp_def="tmalign")
+    assert torch.equal(tr_raw._template_res_ss(t_row), compute_tmalign_dssp(ca, present, smooth=False)[0][pos] + 1)
+    with pytest.raises(ValueError, match="cannot be derived"):
+        _chunk9_transform(store_dir, index, usalign, dssp_def="h_bond")._template_res_ss(t_row)
     assert int(flat[26]) == 0  # the residues past the chain end carry no loss
     assert set(flat.tolist()) <= {0, 1, 2, 3} and int((flat > 0).sum()) == 26
 
@@ -753,7 +765,8 @@ def test_chunk_ss_head_forward_backward_and_configs(tmp_path):
         inspect.signature(CATPairReferenceTransform.__mro__[1].__init__).parameters
     )
     assert set(ref) - {"_target_"} <= accepted, sorted(set(ref) - {"_target_"} - accepted)
-    assert ref.reference_mode == "mpnn_chunk9" and ref.chunk_ss_target and not ref.use_template_seq
+    assert ref.reference_mode == "mpnn_chunk9" and ref.chunk_ss_target and ref.use_template_seq and ref.template_seq_mask_prob == 0.25
+    assert ref.dssp_def == "tmalign_smooth"
     nn_cfg = OmegaConf.load(os.path.join(root, "experiment_config", "model", "nn", "contact_map_tri_v2_t8_chunk9.yaml"))
     assert nn_cfg.reference_mode == "mpnn_chunk9" and nn_cfg.chunk_ss_head.enabled and not nn_cfg.mlm_head.enabled
     assert nn_cfg.max_topology_he_len == ref.max_topology_he_len == 64
