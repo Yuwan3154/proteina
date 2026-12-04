@@ -704,8 +704,10 @@ def test_chunk_ss_target_labels_and_template_sequence_switch(tmp_path):
     tr_raw = _chunk9_transform(store_dir, index, usalign, dssp_def="tmalign")
     tr_raw._ensure_loaded()
     assert torch.equal(tr_raw._template_res_ss(t_row), compute_tmalign_dssp(ca, present, smooth=False)[0][pos] + 1)
+    tr_hb = _chunk9_transform(store_dir, index, usalign, dssp_def="h_bond")
+    tr_hb._ensure_loaded()
     with pytest.raises(ValueError, match="cannot be derived"):
-        _chunk9_transform(store_dir, index, usalign, dssp_def="h_bond")._template_res_ss(t_row)
+        tr_hb._template_res_ss(t_row)
     assert int(flat[26]) == 0  # the residues past the chain end carry no loss
     assert set(flat.tolist()) <= {0, 1, 2, 3} and int((flat > 0).sum()) == 26
 
