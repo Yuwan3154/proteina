@@ -34,6 +34,7 @@ datamodule:
       index_mmap: False                          # read the index into RAM in the datamodule setup, shared with the forked workers (mmap cost ~60 ms per item on the shared file system)
       exclude_own_synthetic: False               # ??? NEW: a synthetic template edited from the query's own unit is a different entry; the T8 regime used exactly that
       store_dir: ${oc.env:CAT_STORE_DIR}          # chunk features + template coordinates are built from the UnitStore
+      placeholder_span: seqres                   # user 2026-12-04 (as T8b): dropped-reference chunks over the query's residue-number span
       reference_mode: mpnn_chunk9                # NEW vs the plain run: 9-residue chunk tokens instead of the SSE-element sequence
       chunk_size: 9
       chunk_ss_target: True                      # NEW: per-residue loop/helix/strand targets of the masked chunks, labels = dssp_def below

@@ -9,8 +9,9 @@
 #SBATCH --requeue
 #SBATCH --open-mode=append
 #SBATCH --signal=B:USR1@60
-# node5101: DDP dies in the first NCCL broadcast; node5204: under-allocates GRES; node3006: CUDA init failure (10-13).
-#SBATCH --exclude=node5101,node5204,node3006
+# node5101: DDP dies in the first NCCL broadcast; node5204: under-allocates GRES; node3006: CUDA init failure (10-13); node3101: cudaGetDeviceCount Error 919, killed segment 1 of confind_indel_synth after 50 s (12-02);
+# node4400/4601: granted 1 of 2 requested H200s; node4500: CUDA Error 919; node4301/4801: on the memory note's H200 exclude list (12-02).
+#SBATCH --exclude=node3006,node3101,node4301,node4400,node4500,node4601,node4801,node5101,node5204
 #
 # T2 CAT-topology regime (user 2026-10-27/29: CATH 30 % / TED 70 % draw per CAT, Engaging H200). Clone of run_tri_t8.sbatch with the CAT store
 # + reference index (CAT_STORE_DIR) instead of the T8 pack/index and the T8 split. Partition / --gres / --time are given at submit; the GPU TYPE

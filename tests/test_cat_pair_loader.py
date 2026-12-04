@@ -14,8 +14,8 @@ import torch
 from omegaconf import OmegaConf
 
 from proteinfoundation.datasets import cat_unit_store as cus
-from proteinfoundation.datasets.cat_pair_data import CATPairLightningDataModule, CATPairReferenceTransform, CATUnitDataset
-from proteinfoundation.datasets.sse_topology import N_PAIR_FEATURES, PAIR_FEATURE_NAMES, STRUCTURAL_PAIR_FEATURES
+from proteinfoundation.datasets.cat_pair_data import CATPairLightningDataModule, CATPairReferenceTransform, CATUnitDataset, query_positions
+from proteinfoundation.datasets.sse_topology import N_PAIR_FEATURES, PAIR_FEATURE_NAMES, STRUCTURAL_PAIR_FEATURES, dssp_to_runs
 from proteinfoundation.datasets.transforms import ChainBreakPerResidueTransform, ContactMapTransform, DSSPTargetTransform
 from proteinfoundation.nn.chunk_ss import chunk_ss_loss
 from proteinfoundation.nn.contact_map_tri_v2 import ContactMapTriV2
@@ -23,6 +23,13 @@ from proteinfoundation.nn.mpnn_topology_encoder import TEMPLATE_SEQ_MASK_TOKEN
 from proteinfoundation.utils.cluster_utils import CATUniformSampler
 from proteinfoundation.utils.dssp_utils import compute_tmalign_dssp
 from proteinfoundation.utils.precompute_cat_pair_index import entry_rows, merge_rows
+
+
+def test_query_positions_keep_gaps_and_repair_insertions():
+    rn = torch.tensor([10, 11, 15, 15, 16, 14, 20])  # gap 11->15, insertion code (15, 15), reset (16 -> 14)
+    assert query_positions(rn).tolist() == [0, 1, 5, 6, 7, 8, 10]
+    assert query_positions(torch.tensor([7, 8, 9])).tolist() == [0, 1, 2]
+    assert query_positions(torch.tensor([3])).tolist() == [0]
 
 
 def test_seg_roundtrip():
@@ -96,7 +103,7 @@ USALIGN = os.environ.get("T2CAT_USALIGN")
 
 
 needs_toy = pytest.mark.skipif(not (TOY and USALIGN), reason="needs the SuperCloud toy inputs (T2CAT_TOY_DIR, T2CAT_USALIGN)")
-TR_KW = dict(drop_prob=0.0, mutate_prob=0.0, type_mutate_prob=0.0, token_mask_prob=0.0, sse_types=[0, 1, 2], single_token_types=[0],
+TR_KW = dict(dssp_def="h_bond", drop_prob=0.0, mutate_prob=0.0, type_mutate_prob=0.0, token_mask_prob=0.0, sse_types=[0, 1, 2], single_token_types=[0],
              element_types=[0, 1, 2], elem_features=True, max_topology_len=128, max_topology_he_len=96)
 
 
@@ -114,7 +121,8 @@ def toy():
         e = store.entry(eid)
         f, m = torch.from_numpy(np.array(e["coords"])), torch.from_numpy(np.array(e["mask"]))
         cm = cb8_contacts(f, m, 3)
-        got, sk = entry_rows(store, eid, by_entry[eid], cm, tuple(meta["element_types"]), meta["loop_axis"], int(meta["min_len"]))
+        got, sk = entry_rows(store, eid, by_entry[eid], cm, tuple(meta["element_types"]), meta["loop_axis"], int(meta["min_len"]),
+                             dssp_def="h_bond")  # the production index: whole-chain pydssp, cut to the domain
         rows.update({r["member_id"]: r for r in got})
         cbits[eid] = np.packbits(cm.numpy().astype(bool).reshape(-1))
         skips += sk
@@ -330,6 +338,34 @@ def test_datamodule_batches(toy):
     assert b["contact_map"].shape[1:] == b["residue_type"].shape[1:] * 2
     served = sum(int(x["residue_type"].shape[0]) for x in batches)
     assert served >= 2, "an epoch serves one member per CAT (2 CATs in the toy)"
+
+
+@needs_toy
+def test_sse_tmalign_smooth_whole_entry_runs(toy):
+    """v3 SSE run: tmalign_smooth tokens come from the whole entry's CA cut to the member, projected onto the stored elements."""
+    store_dir = os.path.join(TOY, "store")
+    tr = _transform(toy, dssp_def="tmalign_smooth", store_dir=store_dir)
+    tr._ensure_loaded()
+    rows = [int(tr._id_to_row[m]) for m in toy["store"].members.member_id if m in tr._id_to_row]
+    assert rows, "toy index has no rows"
+    n_multi = 0
+    for row in rows:
+        entry_id, seg = tr._member_meta[str(tr._index["ids"][row])]
+        n_multi += ";" in seg
+        e = toy["store"].entry(entry_id)
+        ca = torch.from_numpy(np.array(e["coords"][:, 1])).float()[None]
+        present = torch.from_numpy(np.array(e["mask"][:, 1])).bool()[None]
+        want = compute_tmalign_dssp(ca, present, smooth=True)[0][torch.from_numpy(cus.seg_positions(seg)).long()]
+        assert torch.equal(tr._entry_tmalign_ss(row), want)
+        runs = tr._resolve_row_reference_inputs(row)[0]
+        assert runs == dssp_to_runs(want, min_len=tr.alphabet.min_len), entry_id
+    feats = tr._build_reference(rows[0], 40, augment=False)
+    assert feats["topology_he_tokens"].numel() > 0
+    print(f"tmalign_smooth SSE rows checked: {len(rows)} ({n_multi} multi-segment members)")
+    # h_bond keeps the stored runs exactly
+    th = _transform(toy, dssp_def="h_bond", store_dir=store_dir)
+    th._ensure_loaded()
+    assert th._resolve_row_reference_inputs(rows[0])[0] == th._runs_for(rows[0])
 
 
 @needs_toy
@@ -666,6 +702,7 @@ def test_chunk_ss_target_labels_and_template_sequence_switch(tmp_path):
     flat = target.reshape(-1)
     assert torch.equal(flat[:26], expected)  # every chunk is masked (token_mask_prob = 1)
     tr_raw = _chunk9_transform(store_dir, index, usalign, dssp_def="tmalign")
+    tr_raw._ensure_loaded()
     assert torch.equal(tr_raw._template_res_ss(t_row), compute_tmalign_dssp(ca, present, smooth=False)[0][pos] + 1)
     with pytest.raises(ValueError, match="cannot be derived"):
         _chunk9_transform(store_dir, index, usalign, dssp_def="h_bond")._template_res_ss(t_row)
@@ -687,6 +724,8 @@ def test_chunk_ss_target_labels_and_template_sequence_switch(tmp_path):
     tr_seq = _chunk9_transform(store_dir, index, usalign, use_template_seq=True, template_seq_mask_prob=0.0)
     f_seq, _ = tr_seq.nonself_reference("u0@1.10.8", 22, seed=0)
     assert not bool((f_seq["template_aatype"] == TEMPLATE_SEQ_MASK_TOKEN).any())
+    tri = f_seq["template_residue_idx"]
+    assert int(tri[0]) == 0 and bool((tri[1:] > tri[:-1]).all())  # template numbering = query_positions of its residue numbers
 
     # a dropped (fully masked) reference keeps the key, all zero: no loss on a reference the model never saw
     tr_drop = _chunk9_transform(store_dir, index, usalign, drop_prob=1.0)
@@ -737,10 +776,11 @@ def test_chunk_ss_head_forward_backward_and_configs(tmp_path):
     assert batch["topology_chunk_ss_target"].shape == (B, T, 9)
     net = ContactMapTriV2(
         pair_dim=64, tri_hidden=64, n_blocks_ref=1, n_blocks_query=1, transition_hidden=128, dim_cond=64, max_topology_he_len=32,
-        max_rel_pos=32, topology_vocab_size=45, n_elem_features=1, pair_ref_features="both", query_pos="index",
+        max_rel_pos=32, topology_vocab_size=45, n_elem_features=1, pair_ref_features="both", query_pos="seqres",
         reference_mode="mpnn_chunk9", align_head={"enabled": True}, mlm_head={"enabled": False},
         chunk_ss_head={"enabled": True}, compile={"enabled": False},
     )
+    assert batch["residue_seqres_idx"].shape == (B, Lp)  # the padded loader carries the gap-preserving query positions
     assert net.mlm_head is None and net.chunk_ss_head is not None
     with torch.no_grad():
         torch.nn.init.normal_(net.out.weight, std=0.02)
@@ -769,6 +809,17 @@ def test_chunk_ss_head_forward_backward_and_configs(tmp_path):
     assert ref.dssp_def == "tmalign_smooth"
     nn_cfg = OmegaConf.load(os.path.join(root, "experiment_config", "model", "nn", "contact_map_tri_v2_t8_chunk9.yaml"))
     assert nn_cfg.reference_mode == "mpnn_chunk9" and nn_cfg.chunk_ss_head.enabled and not nn_cfg.mlm_head.enabled
+    assert nn_cfg.query_pos == "seqres" and ref.placeholder_span == "seqres"
+    # v3 SSE run: T8b model (query_pos seqres) + tmalign_smooth dataset with the store and the seqres placeholder span
+    v3 = OmegaConf.load(os.path.join(root, "experiment_config", "training_contact_tri_cat_confind_v3.yaml"))
+    assert v3.dataset == "cat_pair_confind_t8_v3" and "contact_map_tri_v2_t8b" in str(v3.defaults)
+    assert OmegaConf.load(os.path.join(root, "experiment_config", "model", "nn", "contact_map_tri_v2_t8b.yaml")).query_pos == "seqres"
+    ds_v3 = OmegaConf.load(os.path.join(root, "datasets_config", "pdb", "cat_pair_confind_t8_v3.yaml"))
+    ref_v3 = [t for t in ds_v3.datamodule.transforms if t._target_.endswith("CATPairReferenceTransform")][0]
+    assert set(ref_v3) - {"_target_"} <= accepted, sorted(set(ref_v3) - {"_target_"} - accepted)
+    assert ref_v3.dssp_def == "tmalign_smooth" and ref_v3.placeholder_span == "seqres" and "store_dir" in ref_v3
+    assert ref_v3.get("reference_mode", "sse") == "sse"
+    assert [t for t in ds_v3.datamodule.transforms if t._target_.endswith("DSSPTargetTransform")][0].dssp_def == "tmalign_smooth"
     assert nn_cfg.max_topology_he_len == ref.max_topology_he_len == 64
     exp_cfg = OmegaConf.load(os.path.join(root, "experiment_config", "training_contact_tri_cat_confind_chunk9_ss.yaml"))
     assert exp_cfg.dataset == "cat_pair_confind_chunk9_ss"

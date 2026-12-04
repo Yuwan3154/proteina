@@ -47,6 +47,14 @@ AA = "ARNDCQEGHILKMFPSTWYV"  # openfold restype order (the unit store's aatype)
 CA_IDX = 1
 
 
+def query_positions(resnum: torch.Tensor) -> torch.Tensor:
+    """Gap-preserving query positions (user 2026-12-04): residue numbers rebased to the first residue; an insertion code or a
+    numbering reset (non-increasing step) advances by one, like mmCIF label_seq_id: pos[i] = max(rel[i], pos[i-1] + 1)."""
+    rel = resnum.long() - resnum[0].long()
+    ar = torch.arange(rel.numel(), dtype=torch.long)
+    return ar + torch.cummax(rel - ar, dim=0).values
+
+
 def write_ca_pdb(ca_xyz: np.ndarray, present: np.ndarray, path: str) -> List[int]:
     """CA-only PDB, byte-identical to precompute_synthetic_topology_index.write_ca_pdb but formatted from python floats in one pass
     (the original spent ~10 ms per call in a per-atom generator); returns written_index -> structure_index."""
@@ -122,7 +130,7 @@ class CATPairReferenceTransform(TopologyReferenceTransform):
         if fresh:
             for key in ("ca_flat", "elem_flat", "ca_offset", "row_entry", "row_pool", "pool_members_flat", "pool_members_offset", "row_src"):
                 assert key in self._index, f"{self.index_path} lacks {key}: not an index of utils/precompute_cat_pair_index"
-        if self.reference_mode == "mpnn_chunk9" and self._unit_store is None and self.store_dir is not None:
+        if self._unit_store is None and self.store_dir is not None:
             st = UnitStore(self.store_dir)
             self._unit_store = st
             self._member_meta = {
@@ -130,23 +138,27 @@ class CATPairReferenceTransform(TopologyReferenceTransform):
                 for m, e, s in zip(st.members.member_id, st.members.entry_id, st.members.seg)
             }
 
-    def _template_res_ss(self, row: int) -> torch.Tensor:
-        """Per-residue SSE label of a member (1 loop, 2 helix, 3 strand, 0 = no label), always the store's convention of DSSP on
-        the whole chain, cut to the domain: h_bond = the index's stored runs; tmalign / tmalign_smooth = recomputed from the unit's
-        whole-entry CA (whatever the index stores; the index builder runs those on the domain crop)."""
-        if self.dssp_def == "h_bond":
-            idx_def = str(self._index.get("dssp_def", "h_bond"))
-            if idx_def != "h_bond":
-                raise ValueError(f"chunk_ss_target labels: h_bond cannot be derived from an index stored as {idx_def!r}")
-            return super()._template_res_ss(row)
+    def _entry_tmalign_ss(self, row: int) -> torch.Tensor:
+        """tmalign / tmalign_smooth class (0 loop, 1 helix, 2 strand, -1 invalid) of a member's residues, computed on the
+        unit's whole entry and cut to the member: the store's convention of DSSP on the whole chain, cut to the domain."""
         if self._unit_store is None or self._member_meta is None:
-            raise ValueError(f"chunk_ss_target labels: dssp_def {self.dssp_def!r} needs the unit store")
+            raise ValueError(f"dssp_def {self.dssp_def!r} needs the unit store (store_dir)")
         entry_id, seg = self._member_meta[str(self._index["ids"][row])]
         e = self._unit_store.entry(entry_id)
         ca = torch.from_numpy(np.array(e["coords"][:, CA_IDX])).float()
         present = torch.from_numpy(np.array(e["mask"][:, CA_IDX])).bool()
         ss = compute_tmalign_dssp(ca[None], present[None], smooth=(self.dssp_def == "tmalign_smooth"))[0]
-        return ss[torch.from_numpy(seg_positions(seg)).long()] + 1  # invalid (-1) lands on 0 = no label
+        return ss[torch.from_numpy(seg_positions(seg)).long()]
+
+    def _template_res_ss(self, row: int) -> torch.Tensor:
+        """Per-residue SSE label of a member (1 loop, 2 helix, 3 strand, 0 = no label): h_bond = the index's stored runs
+        (whole chain, cut to the domain); tmalign / tmalign_smooth = ``_entry_tmalign_ss``, whatever the index stores."""
+        if self.dssp_def == "h_bond":
+            idx_def = str(self._index.get("dssp_def", "h_bond"))  # the store index describes its pydssp runs in words
+            if idx_def in ("tmalign", "tmalign_smooth", "mpnn_chunk9"):
+                raise ValueError(f"chunk_ss_target labels: h_bond cannot be derived from an index stored as {idx_def!r}")
+            return super()._template_res_ss(row)
+        return self._entry_tmalign_ss(row) + 1  # invalid (-1) lands on 0 = no label
 
     def _template_res_tensors_for(
         self, t_row: int, target_T: int, augment: bool
@@ -168,7 +180,7 @@ class CATPairReferenceTransform(TopologyReferenceTransform):
         amask = torch.from_numpy(np.array(e["mask"][pos])).bool()
         aatype = torch.from_numpy(np.array(e["aatype"][pos])).long().clamp(0, 20)
         resnum = torch.from_numpy(np.array(e["resnum"][pos])).long()
-        res_idx = (resnum - resnum[0]) if resnum.numel() > 0 else torch.zeros(0, dtype=torch.long)
+        res_idx = query_positions(resnum) if resnum.numel() > 0 else torch.zeros(0, dtype=torch.long)  # same numbering as the query
 
         x4 = full[:cap_res, list(MPNN_ATOM4_INDICES), :]
         m4 = amask[:cap_res, list(MPNN_ATOM4_INDICES)].all(dim=-1).float()
@@ -222,6 +234,14 @@ class CATPairReferenceTransform(TopologyReferenceTransform):
                 elem_chunk = torch.arange(L_t, dtype=torch.long) // self.chunk_size
                 return runs, he_contact, structural, None, elem_chunk
 
+        if self.reference_mode == "sse" and self.dssp_def != "h_bond":
+            # SSE tokens under tmalign / tmalign_smooth: whole-entry classes instead of the base class's per-row (domain) CA
+            runs = self._runs_for(t_row)
+            he_contact = self._he_contact_for(t_row)
+            structural = self._he_structural_for(t_row, he_contact.shape[0])
+            if not runs:
+                return runs, he_contact, structural, None, None
+            return self._project_runs_and_features(runs, self._entry_tmalign_ss(t_row), he_contact, structural)
         return super()._resolve_row_reference_inputs(t_row)
 
     def _has_valid_template_row(self, t_row: int) -> bool:
@@ -385,6 +405,7 @@ class CATUnitDataset(torch.utils.data.Dataset):
         g.residue_type = aatype
         g.sequence = "".join(AA[j] for j in aatype.tolist())
         g.residue_pdb_idx = torch.from_numpy(np.array(e["resnum"][pos])).long()
+        g.residue_seqres_idx = query_positions(g.residue_pdb_idx)  # read by query_pos / placeholder_span 'seqres'
         g.seq_pos = torch.arange(coords.shape[0]).unsqueeze(-1)
         g.contact_map_confind = torch.from_numpy(cm)
         g.cath_code = [mem["cat"]]
