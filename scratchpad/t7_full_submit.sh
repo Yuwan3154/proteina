@@ -9,7 +9,7 @@ TB=$S/c2c_store/c2c_cb8_tbeta/final_tbeta_s29620.ckpt
 TW=$S/t7/twin_t7q_s18800.ckpt
 DCB=pdb_train_contact-CB8_S25_max384_purge-test_cutoff-190828
 DCF=pdb_train_contact-confind_S25_max384_purge-test_cutoff-190828
-G="--gres=gpu:l40s:1 --cpus-per-task=8 --mem=32G --time=06:00:00 --exclude=node5101"
+G="--gres=gpu:l40s:1 --cpus-per-task=8 --mem=32G --time=06:00:00"
 cd $S/proteina_t7
 for i in 0 1 2 3 4 5 6 7; do c=c0$i
   for m in cb8 cf; do

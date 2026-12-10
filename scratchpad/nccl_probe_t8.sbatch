@@ -13,7 +13,6 @@
 source /etc/profile >/dev/null 2>&1 || true
 set -uo pipefail
 ENV_DIR=/home/chenxiou/cue-openfold-env-sm120
-module load cuda/12.8 2>/dev/null || module load cuda/12.6 2>/dev/null || true
 CC=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | tr -d ' ' | sort -u)
 export CUE_HOST=engaging TORCH_CUDA_ARCH_LIST="$CC"
 source "$ENV_DIR/.venv/bin/activate"

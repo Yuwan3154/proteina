@@ -25,7 +25,6 @@ set -uo pipefail
 ENV_DIR=/home/chenxiou/cue-openfold-env-sm120
 PYG_INDEX=https://data.pyg.org/whl/torch-2.7.1+cu128.html
 
-module load cuda/12.8 2>/dev/null || module load cuda/12.6 2>/dev/null || true
 export CUE_HOST=engaging TORCH_CUDA_ARCH_LIST=12.0
 source "$ENV_DIR/.venv/bin/activate"
 source "$ENV_DIR/activate.sh"

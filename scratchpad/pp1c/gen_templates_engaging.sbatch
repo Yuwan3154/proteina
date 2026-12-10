@@ -26,7 +26,6 @@ MAN=/orcd/scratch/orcd/011/chenxiou/t2_extra/export/manifest.csv
 OUT=/orcd/scratch/orcd/011/chenxiou/t2_extra/templates
 NUM_SHARDS="${NUM_SHARDS:?}"
 SHARD="${SLURM_ARRAY_TASK_ID:?array task id = shard}"
-module load cuda/12.8 2>/dev/null || module load cuda/12.6 2>/dev/null || true
 module load miniforge
 set +u
 source "$(conda info --base)/etc/profile.d/conda.sh"

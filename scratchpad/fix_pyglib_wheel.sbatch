@@ -19,7 +19,6 @@ source /etc/profile >/dev/null 2>&1 || true
 set -uo pipefail
 
 PYG_INDEX=https://data.pyg.org/whl/torch-2.7.1+cu128.html
-module load cuda/12.8 2>/dev/null || module load cuda/12.6 2>/dev/null || true
 # activate.sh (line 40) HARD-REQUIRES this and aborts without it. 12.0 = sm_120 Blackwell,
 # the same value the earlier working sm_120 job used. Only needs to be SET for an import
 # test, but it must be set or activate.sh refuses.

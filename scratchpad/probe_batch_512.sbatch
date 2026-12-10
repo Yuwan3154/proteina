@@ -23,7 +23,6 @@ export PROBE_L="${PROBE_L:-512}"
 ENVKIND="${ENVKIND:?set ENVKIND to sm120 or conda}"
 
 if [ "$ENVKIND" = "sm120" ]; then
-    module load cuda/12.8 2>/dev/null || module load cuda/12.6 2>/dev/null || true
     export CUE_HOST=engaging TORCH_CUDA_ARCH_LIST=12.0
     source /home/chenxiou/cue-openfold-env-sm120/.venv/bin/activate
     source /home/chenxiou/cue-openfold-env-sm120/activate.sh

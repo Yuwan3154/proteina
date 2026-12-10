@@ -9,8 +9,6 @@
 #SBATCH --requeue
 #SBATCH --open-mode=append
 #SBATCH --signal=B:USR1@60
-# node5101: DDP dies in the first NCCL broadcast; node5204: under-allocates GRES; node3006: CUDA init failure (10-13).
-#SBATCH --exclude=node5101,node5204,node3006
 #
 # T8b (user 2026-10-20): copy of run_tri_t8.sbatch with the T8b config; REPO, SYNTH_INDEX_DIR, PACK_PATH and
 # SEQRES_INDEX_PATH are REQUIRED (no T8 defaults) and checked to exist, as are the data dir and the val fixed list.
@@ -44,7 +42,6 @@ ACCUM="${ACCUM:?ACCUM (gradient accumulation) is required}"
 [ -d "$DATA_PATH/pdb_train_t8b" ] || { echo "FATAL: no T8b data dir at $DATA_PATH/pdb_train_t8b"; exit 84; }
 [ -f "$VAL_FIXED" ] || { echo "FATAL: no val fixed list at $VAL_FIXED"; exit 85; }
 
-module load cuda/12.8 2>/dev/null || module load cuda/12.6 2>/dev/null || true
 GPU_CC=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | tr -d ' ' | sort -u)
 [ -n "$GPU_CC" ] && [ "$(echo "$GPU_CC" | wc -l)" -eq 1 ] || { echo "FATAL: need exactly one GPU arch, got: '$GPU_CC'"; exit 79; }
 GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | sort -u)

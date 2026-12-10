@@ -16,7 +16,6 @@ set -uo pipefail
 REPO=/orcd/scratch/orcd/011/chenxiou/proteina_tri
 cd "$REPO"
 ENV_DIR=/home/chenxiou/cue-openfold-env-sm120
-module load cuda/12.8 2>/dev/null || module load cuda/12.6 2>/dev/null || true
 export CUE_HOST=engaging
 # ⛔ This benchmark uses NO GPU -- it times the dataloader only. Submitting it with --gres put
 # it behind QOSMaxGRESPerUser (preemptable cap 4, and tri alone holds 2), so it could never

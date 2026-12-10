@@ -9,8 +9,6 @@
 #SBATCH --requeue
 #SBATCH --open-mode=append
 #SBATCH --signal=B:USR1@60
-# node5101: DDP dies in the first NCCL broadcast; node5204: under-allocates GRES; node3006: CUDA init failure (10-13).
-#SBATCH --exclude=node5101,node5204,node3006
 #
 # T8 ConFind tri v2 (user 2026-10-09..14). Clone of run_tri_cb8synth_h200x4.sbatch with the T8 config, index, pack and
 # compile caches. Partition / --gres / --time are given at submit. GPU TYPE IS PINNED for the run (user 2026-10-14 "(a) ...
@@ -37,7 +35,6 @@ ACCUM="${ACCUM:?ACCUM (gradient accumulation) is required}"
     || { echo "FATAL: no T8 index under $SYNTH_INDEX_DIR"; exit 76; }
 [ -f "$PACK_PATH" ] && [ -f "$PACK_PATH.idx.npz" ] || { echo "FATAL: no pack at $PACK_PATH"; exit 77; }
 
-module load cuda/12.8 2>/dev/null || module load cuda/12.6 2>/dev/null || true
 GPU_CC=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | tr -d ' ' | sort -u)
 [ -n "$GPU_CC" ] && [ "$(echo "$GPU_CC" | wc -l)" -eq 1 ] || { echo "FATAL: need exactly one GPU arch, got: '$GPU_CC'"; exit 79; }
 GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | sort -u)

@@ -9,7 +9,6 @@ OUT=$(realpath -m "${2:?usage: run_t8_compile_stress.sh NPROC OUT_DIR [args...]}
 shift 2
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 ENV_DIR=/home/chenxiou/cue-openfold-env-sm120
-module load cuda/12.8 2>/dev/null || module load cuda/12.6 2>/dev/null || true
 export CUE_HOST=engaging TORCH_CUDA_ARCH_LIST=9.0
 source "$ENV_DIR/.venv/bin/activate"
 source "$ENV_DIR/activate.sh"

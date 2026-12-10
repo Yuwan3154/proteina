@@ -12,9 +12,6 @@
 #SBATCH --requeue
 #SBATCH --open-mode=append
 #SBATCH --signal=B:USR1@60
-# node5101: every DDP job there dies in the first NCCL broadcast (illegal memory access; 60 tri FT + 3 c2c
-# segments on 2026-09-27, any model, P2P on or off). Header, so chain successors inherit it.
-#SBATCH --exclude=node5101
 #
 # tri retrain: CB-8 contacts + synthetic references + vocab 44 + aux heads, 4x H200 on mit_preemptable
 # (user directive 2026-09-09; h200:4 is the whole per-user preemptable GPU cap). Clone of
@@ -49,7 +46,6 @@ CONFIG="${CONFIG:-training_contact_tri_full384_cb8synth_v1}"
 RUN="${RUN:-tri_cb8synth}"
 NGPU="${NGPU:-4}"
 
-module load cuda/12.8 2>/dev/null || module load cuda/12.6 2>/dev/null || true
 # Arch from the allocated GPUs, not hard-coded: no kernel on the tri path needs a specific arch (pure PyTorch +
 # Triton), and TORCH_CUDA_ARCH_LIST only steers JIT extension builds. All GPUs of one job must share an arch.
 CC=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | tr -d ' ' | sort -u)

@@ -14,7 +14,6 @@
 # failure instead. Restore the prior state and prove torch_geometric still works.
 source /etc/profile >/dev/null 2>&1 || true
 set -uo pipefail
-module load cuda/12.8 2>/dev/null || true
 export CUE_HOST=engaging TORCH_CUDA_ARCH_LIST=12.0
 set +u
 source /home/chenxiou/cue-openfold-env-sm120/.venv/bin/activate

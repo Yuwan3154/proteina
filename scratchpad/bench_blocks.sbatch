@@ -17,7 +17,6 @@
 set -uo pipefail
 REPO=/orcd/scratch/orcd/011/chenxiou/proteina_sh
 cd "$REPO"
-module load cuda/12.8 2>/dev/null || module load cuda/12.6 2>/dev/null || true
 export DATA_PATH=/orcd/pool/006/chenxiou/proteina/data
 export SKIP_CONFIND_PRECOMPUTE=1 PYTHONPATH=$REPO${PYTHONPATH:+:$PYTHONPATH}
 export TMPDIR=/orcd/scratch/orcd/011/chenxiou/.tmp

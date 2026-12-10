@@ -33,7 +33,6 @@ CONFIG="${CONFIG:-training_contact_tri_full384_ot_fgw_v1}"
 RUN="${RUN:-tri_full384_ot_fgw}"
 NGPU="${NGPU:-2}"
 
-module load cuda/12.8 2>/dev/null || module load cuda/12.6 2>/dev/null || true
 export CUE_HOST=engaging TORCH_CUDA_ARCH_LIST=9.0
 source "$ENV_DIR/.venv/bin/activate"
 source "$ENV_DIR/activate.sh"

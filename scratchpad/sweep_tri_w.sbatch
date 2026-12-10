@@ -25,7 +25,6 @@ export SYNTH_INDEX_DIR="${SYNTH_INDEX_DIR:-/orcd/scratch/orcd/011/chenxiou/synth
 export ALIGN_W="${ALIGN_W:?}" MLM_W="${MLM_W:?}"
 ARM="${ARM:?ARM names the run (tri_cb8sw_<ARM>)}"
 MAX_STEPS="${MAX_STEPS:?}"
-module load cuda/12.8 2>/dev/null || module load cuda/12.6 2>/dev/null || true
 export CUE_HOST=engaging TORCH_CUDA_ARCH_LIST="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d ' ')"
 source "$ENV_DIR/.venv/bin/activate"
 source "$ENV_DIR/activate.sh"
