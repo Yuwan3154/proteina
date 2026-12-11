@@ -23,7 +23,6 @@ RUN=ca_dssp_extlig_no-sin-pos-emb_beta-1p3-2_finetune-all_v1p6_default-fold-sum_
 REPO=/home/chenxiou/proteina       # NOT the pip -e source; imports resolve to pip -e at /orcd/pool
 LAUNCHER=run_extlig_catbalanced_nocat_full_sbatch.sh
 STREAK_FILE="$REPO/store/$RUN/.noprogress_streak"
-EXCLUDE_FILE="$REPO/store/$RUN/.exclude_nodes"
 MAX_NOPROGRESS=3
 
 resubmit() {  # anti-dup: skip if another instance of this job name is already queued (exclude self)
@@ -32,17 +31,15 @@ resubmit() {  # anti-dup: skip if another instance of this job name is already q
   if [ -n "$existing" ]; then
     echo "[$(date)] resubmit: elft_nocat already queued ($existing) -> skip"; return 0
   fi
-  local exarg=""
-  [ -s "$EXCLUDE_FILE" ] && exarg="--exclude=$(sort -u "$EXCLUDE_FILE" | paste -sd, -)"
-  echo "[$(date)] resubmit: submitting fresh $LAUNCHER ${exarg}"
-  (cd "$REPO" && sbatch ${exarg} --export=ALL "$LAUNCHER") || true
+  echo "[$(date)] resubmit: submitting fresh $LAUNCHER"
+  (cd "$REPO" && sbatch --export=ALL "$LAUNCHER") || true
 }
 
 TORCH_PID=0
 on_term() {  # SIGTERM = 6h wall hit -> treat as a normal chain link: resubmit + exit
   echo "[$(date)] SIGTERM (time-limit) -> resubmit + exit 0."
   kill -TERM "${TORCH_PID:-0}" 2>/dev/null || true
-  rm -f "$STREAK_FILE" "$EXCLUDE_FILE"   # the job RAN (not a startup fault) -> reset no-progress state
+  rm -f "$STREAK_FILE"   # the job RAN (not a startup fault) -> reset no-progress state
   resubmit
   exit 0
 }
@@ -94,18 +91,17 @@ NODE="${SLURMD_NODENAME:-$(hostname -s)}"; NODE="${NODE%%.*}"
 
 if [ "$RC" -eq 0 ]; then
   echo "[$(date)] clean finish (max_steps) -> done, no resubmit."
-  rm -f "$STREAK_FILE" "$EXCLUDE_FILE"
+  rm -f "$STREAK_FILE"
 elif [ "$END_MTIME" -gt "$START_MTIME" ]; then
-  echo "[$(date)] non-zero exit AFTER checkpoint progress -> resubmit (reset streak + excludes)."
-  rm -f "$STREAK_FILE" "$EXCLUDE_FILE"
+  echo "[$(date)] non-zero exit AFTER checkpoint progress -> resubmit (reset streak)."
+  rm -f "$STREAK_FILE"
   resubmit
 else
   STREAK=$(cat "$STREAK_FILE" 2>/dev/null || echo 0); STREAK=$((STREAK + 1)); echo "$STREAK" > "$STREAK_FILE"
-  echo "$NODE" >> "$EXCLUDE_FILE"
   if [ "$STREAK" -ge "$MAX_NOPROGRESS" ]; then
-    echo "[$(date)] NO-progress crash #$STREAK (>= $MAX_NOPROGRESS) on $NODE -> likely persistent. STOPPING. Bad nodes: $(sort -u "$EXCLUDE_FILE" | paste -sd, -). Investigate, then resubmit by hand."
+    echo "[$(date)] NO-progress crash #$STREAK (>= $MAX_NOPROGRESS) on $NODE -> likely persistent. STOPPING. Investigate, then resubmit by hand."
   else
-    echo "[$(date)] NO-progress crash #$STREAK on $NODE -> resubmit (excluding crashed nodes)."
+    echo "[$(date)] NO-progress crash #$STREAK on $NODE -> resubmit."
     resubmit
   fi
 fi

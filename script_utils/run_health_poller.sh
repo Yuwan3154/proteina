@@ -2,7 +2,7 @@
 # Detached on-box health poller for the per-round 48M stage-1 run on Engaging.
 # Writes STATUS + ALERTS AND auto-resubmits the chain on a GENUINE chain-down (bash submit_tiered.sh).
 # sbatch ONLY -- NEVER scancel. Defers to the launcher's no-progress cap: if the launcher DELIBERATELY
-# stopped (.noprogress_streak >= MAX_NOPROGRESS = deterministic bug / 3 distinct bad nodes), it does NOT
+# stopped (.noprogress_streak >= MAX_NOPROGRESS = that many no-progress crashes in a row, e.g. a deterministic bug), it does NOT
 # resubmit, only ALERTs (human needed). No agent cron.
 # This is the POLL LOOP. The DURABLE way to run it is the SLURM wrapper run_health_poller.sbatch
 # (a tiny mit_normal CPU job that self-resubmits at its 12h limit) -- a login setsid/nohup process gets
