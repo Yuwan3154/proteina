@@ -11,7 +11,7 @@
 #SBATCH --signal=B:USR1@60
 #
 # T2 CAT-topology regime (user 2026-10-27/29: CATH 30 % / TED 70 % draw per CAT, Engaging H200). Clone of run_tri_t8.sbatch with the CAT store
-# + reference index (CAT_STORE_DIR) instead of the T8 pack/index and the T8 split. Partition / --gres / --time are given at submit; the GPU TYPE
+# + reference index (CAT_STORE_DIR) instead of the T8 pack/index and the T8 split. Partition / account / QOS / --gres / --time are given at submit; the GPU TYPE
 # IS PINNED for the run (successors re-request this job's TresPerNode). BATCH and ACCUM are REQUIRED env and must give NGPU x BATCH x ACCUM = 32
 # (user D4). torchrun + --ntasks-per-node 1 (repo DDP pattern). The loader needs the store on node-reachable fast storage (so3/002) and
 # launches ranks as separate processes (fork workers share the RAM index).
@@ -130,13 +130,14 @@ if [ "$CHAIN" -gt 0 ] && [ -e "$CHAIN_MARK" ]; then
     CHAIN=0
 fi
 if [ "$CHAIN" -gt 0 ]; then
+    # account + QOS passed on (user 2026-12-11): a bare sbatch falls back to mit_general / normal, off the elevated mit_amf_advanced_gpu QOS
     CHAIN=$((CHAIN - 1)) CONFIG="$CONFIG" RUN="$RUN" BATCH="$BATCH" ACCUM="$ACCUM" REPO="$REPO" OVERRIDES="${OVERRIDES:-}" \
     ENV_DIR="$ENV_DIR" CAT_STORE_DIR="$CAT_STORE_DIR" USALIGN_BIN="$USALIGN_BIN" ALIGN_W="$ALIGN_W" MLM_W="$MLM_W" \
-        sbatch --dependency=afterany:${SLURM_JOB_ID} --partition="$SLURM_JOB_PARTITION" --gres="$CHAIN_GRES" \
-               --cpus-per-task="${SLURM_CPUS_PER_TASK:-16}" --mem="${SLURM_MEM_PER_NODE}M" --time="$CHAIN_TIME" \
+        sbatch --dependency=afterany:${SLURM_JOB_ID} --partition="$SLURM_JOB_PARTITION" --account="$SLURM_JOB_ACCOUNT" --qos="$SLURM_JOB_QOS" \
+               --gres="$CHAIN_GRES" --cpus-per-task="${SLURM_CPUS_PER_TASK:-16}" --mem="${SLURM_MEM_PER_NODE}M" --time="$CHAIN_TIME" \
                --job-name="$SLURM_JOB_NAME" "$REPO/run_tri_cat.sbatch" \
         && touch "$CHAIN_MARK" \
-        && echo "[$(date)] queued next chain segment on $SLURM_JOB_PARTITION $CHAIN_GRES $CHAIN_TIME (CHAIN=$((CHAIN - 1)) remaining)"
+        && echo "[$(date)] queued next chain segment on $SLURM_JOB_PARTITION ($SLURM_JOB_ACCOUNT / $SLURM_JOB_QOS) $CHAIN_GRES $CHAIN_TIME (CHAIN=$((CHAIN - 1)) remaining)"
 fi
 
 # a successor segment checks its GPUs only after queueing the next one (user 2026-12-09): a bad allocation (Slurm granted 1 of 2 GPUs, 12-08) used to end the chain
