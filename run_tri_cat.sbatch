@@ -123,6 +123,10 @@ case "$CHAIN_GRES" in gpu:*:*) ;; *) echo "FATAL: gres '$CHAIN_GRES' has no GPU 
 REQ_GPU=${CHAIN_GRES##*:}
 [[ $REQ_GPU =~ ^[1-9][0-9]*$ ]] && [ $((REQ_GPU * BATCH * ACCUM)) -eq 32 ] || { echo "FATAL: requested $REQ_GPU x $BATCH x $ACCUM != 32 (gres $CHAIN_GRES)"; exit 81; }
 
+# full segment length + floor (user 2026-12-13): with --time-min Slurm may shorten a segment to fit before a maintenance window, so
+# successors re-request SEG_TIME (default: this job's TimeLimit, as before) and SEG_TIME_MIN instead of inheriting a shortened limit
+SEG_TIME="${SEG_TIME:-$CHAIN_TIME}"
+SEG_TIME_MIN="${SEG_TIME_MIN:-}"
 CHAIN="${CHAIN:-0}"
 CHAIN_MARK="$REPO/.chain_submitted.${SLURM_JOB_ID:-none}"
 if [ "$CHAIN" -gt 0 ] && [ -e "$CHAIN_MARK" ]; then
@@ -133,11 +137,12 @@ if [ "$CHAIN" -gt 0 ]; then
     # account + QOS passed on (user 2026-12-11): a bare sbatch falls back to mit_general / normal, off the elevated mit_amf_advanced_gpu QOS
     CHAIN=$((CHAIN - 1)) CONFIG="$CONFIG" RUN="$RUN" BATCH="$BATCH" ACCUM="$ACCUM" REPO="$REPO" OVERRIDES="${OVERRIDES:-}" \
     ENV_DIR="$ENV_DIR" CAT_STORE_DIR="$CAT_STORE_DIR" USALIGN_BIN="$USALIGN_BIN" ALIGN_W="$ALIGN_W" MLM_W="$MLM_W" \
+    SEG_TIME="$SEG_TIME" SEG_TIME_MIN="$SEG_TIME_MIN" \
         sbatch --dependency=afterany:${SLURM_JOB_ID} --partition="$SLURM_JOB_PARTITION" --account="$SLURM_JOB_ACCOUNT" --qos="$SLURM_JOB_QOS" \
-               --gres="$CHAIN_GRES" --cpus-per-task="${SLURM_CPUS_PER_TASK:-16}" --mem="${SLURM_MEM_PER_NODE}M" --time="$CHAIN_TIME" \
+               --gres="$CHAIN_GRES" --cpus-per-task="${SLURM_CPUS_PER_TASK:-16}" --mem="${SLURM_MEM_PER_NODE}M" --time="$SEG_TIME" ${SEG_TIME_MIN:+--time-min="$SEG_TIME_MIN"} \
                --job-name="$SLURM_JOB_NAME" "$REPO/run_tri_cat.sbatch" \
         && touch "$CHAIN_MARK" \
-        && echo "[$(date)] queued next chain segment on $SLURM_JOB_PARTITION ($SLURM_JOB_ACCOUNT / $SLURM_JOB_QOS) $CHAIN_GRES $CHAIN_TIME (CHAIN=$((CHAIN - 1)) remaining)"
+        && echo "[$(date)] queued next chain segment on $SLURM_JOB_PARTITION ($SLURM_JOB_ACCOUNT / $SLURM_JOB_QOS) $CHAIN_GRES $SEG_TIME (min ${SEG_TIME_MIN:-none}) (CHAIN=$((CHAIN - 1)) remaining)"
 fi
 
 # a successor segment checks its GPUs only after queueing the next one (user 2026-12-09): a bad allocation (Slurm granted 1 of 2 GPUs, 12-08) used to end the chain
