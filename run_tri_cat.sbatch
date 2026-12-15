@@ -109,7 +109,7 @@ if [ -n "${SIBLING_FILE:-}" ]; then
     echo "$SLURM_JOB_ID" > "$SIBLING_FILE.committed" || echo "[$(date)] WARNING: could not write $SIBLING_FILE.committed"
     for j in $(cat "$SIBLING_FILE"); do
         [ "$j" = "$SLURM_JOB_ID" ] && continue
-        scancel "$j" || echo "[$(date)] WARNING: scancel $j failed (rc $?); if it starts it exits 'already claimed'"
+        scancel "$j" || { rc=$?; echo "[$(date)] WARNING: scancel $j failed (rc $rc); if it starts it exits 'already claimed'"; }
     done
     unset SIBLING_FILE
 fi
