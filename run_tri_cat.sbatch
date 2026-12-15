@@ -20,7 +20,8 @@ set -uo pipefail
 trap 'echo "[$(date)] SIGUSR1 received; waiting for SIGTERM."' USR1
 # Duplicate submissions of one run on different partitions (user 2026-11-22): the first job to start claims the run; it cancels its
 # siblings only after the preflight checks and the run lock (commit point below), and releases the claim if it dies before that.
-# The claim file keeps the owner id so a --requeue of the owner passes; successors never carry SIBLING_FILE.
+# The claim file keeps the owner id so a --requeue of the owner passes. Every successor is queued the same way (user 2026-12-14), each
+# segment with its own sibling file, so each segment has its own claim.
 if [ -n "${SIBLING_FILE:-}" ]; then
     CLAIM="$SIBLING_FILE.claim"
     if ( set -C; echo "$SLURM_JOB_ID" > "$CLAIM" ) 2>/dev/null; then
@@ -30,7 +31,8 @@ if [ -n "${SIBLING_FILE:-}" ]; then
     else
         echo "FATAL: cannot create claim $CLAIM"; exit 83
     fi
-    trap 'rm -f "$CLAIM"' EXIT
+    # a requeued claimant that already committed keeps the claim on any exit: releasing it would let a leftover copy claim and fork the chain
+    [ -e "$SIBLING_FILE.committed" ] || trap 'rm -f "$CLAIM"' EXIT
 fi
 
 REPO="${REPO:-/orcd/scratch/orcd/011/chenxiou/proteina_t2cat}"
@@ -71,7 +73,7 @@ gpu_checks() {
     echo "[$(date)] gpu=$GPU_NAME x$NGPU (sm $GPU_CC)"
     GPU_CHECKED=1
 }
-# first segment with sibling copies: GPU checks before the commit point, so a bad allocation exits with the copies still queued (user 2026-12-10)
+# a segment with sibling copies: GPU checks before the commit point, so a bad allocation exits with the copies still queued (user 2026-12-10)
 [ -n "${SIBLING_FILE:-}" ] && gpu_checks
 
 # one live segment per run name (same lock as the CB-8 launcher: a LIVE holder state, never "squeue printed something")
@@ -104,7 +106,11 @@ LOCK_PID=$BASHPID
 trap '[ "$BASHPID" = "$LOCK_PID" ] && rm -rf "$LOCK"' EXIT
 if [ -n "${SIBLING_FILE:-}" ]; then
     # commit point: the EXIT trap above replaced the claim-release trap, so the claim now stays for good
-    for j in $(cat "$SIBLING_FILE"); do [ "$j" != "$SLURM_JOB_ID" ] && scancel "$j"; done
+    echo "$SLURM_JOB_ID" > "$SIBLING_FILE.committed" || echo "[$(date)] WARNING: could not write $SIBLING_FILE.committed"
+    for j in $(cat "$SIBLING_FILE"); do
+        [ "$j" = "$SLURM_JOB_ID" ] && continue
+        scancel "$j" || echo "[$(date)] WARNING: scancel $j failed (rc $?); if it starts it exits 'already claimed'"
+    done
     unset SIBLING_FILE
 fi
 echo "[lock] held by $SLURM_JOB_ID on $(hostname)"
@@ -134,18 +140,35 @@ if [ "$CHAIN" -gt 0 ] && [ -e "$CHAIN_MARK" ]; then
     CHAIN=0
 fi
 if [ "$CHAIN" -gt 0 ]; then
-    # account + QOS passed on (user 2026-12-11): a bare sbatch falls back to mit_general / normal, off the elevated mit_amf_advanced_gpu QOS
-    CHAIN=$((CHAIN - 1)) CONFIG="$CONFIG" RUN="$RUN" BATCH="$BATCH" ACCUM="$ACCUM" REPO="$REPO" OVERRIDES="${OVERRIDES:-}" \
-    ENV_DIR="$ENV_DIR" CAT_STORE_DIR="$CAT_STORE_DIR" USALIGN_BIN="$USALIGN_BIN" ALIGN_W="$ALIGN_W" MLM_W="$MLM_W" \
-    SEG_TIME="$SEG_TIME" SEG_TIME_MIN="$SEG_TIME_MIN" \
-        sbatch --dependency=afterany:${SLURM_JOB_ID} --partition="$SLURM_JOB_PARTITION" --account="$SLURM_JOB_ACCOUNT" --qos="$SLURM_JOB_QOS" \
-               --gres="$CHAIN_GRES" --cpus-per-task="${SLURM_CPUS_PER_TASK:-16}" --mem="${SLURM_MEM_PER_NODE}M" --time="$SEG_TIME" ${SEG_TIME_MIN:+--time-min="$SEG_TIME_MIN"} \
-               --job-name="$SLURM_JOB_NAME" "$REPO/run_tri_cat.sbatch" \
-        && touch "$CHAIN_MARK" \
-        && echo "[$(date)] queued next chain segment on $SLURM_JOB_PARTITION ($SLURM_JOB_ACCOUNT / $SLURM_JOB_QOS) $CHAIN_GRES $SEG_TIME (min ${SEG_TIME_MIN:-none}) (CHAIN=$((CHAIN - 1)) remaining)"
+    # one copy per GPU partition (user 2026-12-14), the account / QOS each first-segment copy used; the first to start claims the run
+    NEXT_SIB="$REPO/logs/${SLURM_JOB_NAME}.siblings.${SLURM_JOB_ID}"
+    QUEUED=""; REFUSED=""
+    for TRIPLE in "mit_normal_gpu mit_amf_advanced_gpu mit_amf_advanced_gpu" "mit_preemptable mit_general normal" "pi_so3 mit_general normal"; do
+        read -r P A Q <<< "$TRIPLE"
+        NEW=$(CHAIN=$((CHAIN - 1)) CONFIG="$CONFIG" RUN="$RUN" BATCH="$BATCH" ACCUM="$ACCUM" REPO="$REPO" OVERRIDES="${OVERRIDES:-}" \
+              ENV_DIR="$ENV_DIR" CAT_STORE_DIR="$CAT_STORE_DIR" USALIGN_BIN="$USALIGN_BIN" ALIGN_W="$ALIGN_W" MLM_W="$MLM_W" \
+              SEG_TIME="$SEG_TIME" SEG_TIME_MIN="$SEG_TIME_MIN" SIBLING_FILE="$NEXT_SIB" \
+              sbatch --parsable --dependency=afterany:${SLURM_JOB_ID} --partition="$P" --account="$A" --qos="$Q" \
+                     --gres="$CHAIN_GRES" --cpus-per-task="${SLURM_CPUS_PER_TASK:-16}" --mem="${SLURM_MEM_PER_NODE}M" --time="$SEG_TIME" ${SEG_TIME_MIN:+--time-min="$SEG_TIME_MIN"} \
+                     --job-name="$SLURM_JOB_NAME" "$REPO/run_tri_cat.sbatch")
+        NEW=${NEW%%;*}
+        if [[ $NEW =~ ^[0-9]+$ ]]; then
+            # appended, never overwritten: ids from a retry after a requeue are cancelled at the claimant's commit point too
+            echo "$NEW" >> "$NEXT_SIB"
+            QUEUED="$QUEUED $NEW"
+            echo "Submitted batch job $NEW"
+            echo "[$(date)] queued next chain segment on $P ($A / $Q) $CHAIN_GRES $SEG_TIME (min ${SEG_TIME_MIN:-none}) (CHAIN=$((CHAIN - 1)) remaining)"
+        else
+            REFUSED="$REFUSED $P"
+        fi
+    done
+    # >= 1 copy queued: keep them and mark (user 2026-12-14); none: no mark, so a requeue of this job retries all three
+    [ -n "$QUEUED" ] && touch "$CHAIN_MARK"
+    [ -n "$REFUSED" ] && echo "[$(date)] WARNING: sbatch refused the successor copy on:$REFUSED (queued:${QUEUED:- none}; siblings $NEXT_SIB)"
+    [ -n "$QUEUED" ] || echo "[$(date)] WARNING: NO successor queued; the chain ends with this segment unless it is requeued"
 fi
 
-# a successor segment checks its GPUs only after queueing the next one (user 2026-12-09): a bad allocation (Slurm granted 1 of 2 GPUs, 12-08) used to end the chain
+# a segment without sibling copies checks its GPUs only after queueing the next one (user 2026-12-09): a bad allocation (Slurm granted 1 of 2 GPUs, 12-08) used to end the chain
 [ -n "${GPU_CHECKED:-}" ] || gpu_checks
 export CUE_HOST=engaging TORCH_CUDA_ARCH_LIST="$GPU_CC"
 source "$ENV_DIR/.venv/bin/activate"
